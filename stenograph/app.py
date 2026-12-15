@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .desk import Today, Wave, Mini, Conversation
 from .audio import Capture, Transcriber, devices, recover_audio
 from .config import Settings
 from .db import Database, fingerprint
@@ -103,14 +104,23 @@ class MainWindow(QMainWindow):
         side.addWidget(label("СтеноГраф", "brand"))
         side.addWidget(label("Разговор → знания → действия", "muted", True))
         self.nav = QListWidget()
-        self.nav.addItems(["Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
+        self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.3.0", "muted"))
+        side.addWidget(label("Версия 0.4.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
+        self.today = Today(self.db)
+        self.pages.addWidget(self.today)
+        self.today.meeting.connect(lambda mid: self.go_source(mid, 0))
+        self.today.task.connect(self.open_today_task)
+        self.today.new.clicked.connect(self.today_meeting)
+        self.today.add.clicked.connect(lambda: self.edit_task(standalone=True))
         self.make_meetings()
+        self.mini = Mini(self)
+        self.wave_timer = QTimer(self)
+        self.wave_timer.timeout.connect(self.sample_levels)
         self.make_tasks()
         self.make_search()
         self.make_map()
@@ -188,12 +198,22 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.stop_button)
         actions.addWidget(button("Распознать очередь", self.start_transcriber))
         actions.addWidget(self.elapsed)
+        actions.addWidget(button("Мини-режим", self.show_mini))
+        self.wave = Wave()
+        actions.insertWidget(2, self.wave, 1)
         pane.addLayout(actions)
         self.queue_label = label("Готово к записи", "muted", True)
         pane.addWidget(self.queue_label)
         self.tabs = QTabWidget()
         self.transcript = table(["ID", "Время", "Источник", "Текст"])
-        self.transcript.setColumnHidden(0, True)
+        self.transcript.speakers = {}
+        for col in range(3):
+            self.transcript.setColumnHidden(col, True)
+        self.transcript.horizontalHeader().hide()
+        self.transcript.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.transcript.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.transcript.setShowGrid(False)
+        self.transcript.setItemDelegateForColumn(3, Conversation(self.transcript))
         self.transcript.setWordWrap(True)
         self.transcript.cellDoubleClicked.connect(self.edit_segment)
         self.tabs.addTab(self.transcript, "Расшифровка")
@@ -278,6 +298,16 @@ class MainWindow(QMainWindow):
         row.addWidget(button("Экспорт JSON", self.export_map))
         layout.addLayout(row)
         self.map = MindMap()
+        tools = QHBoxLayout()
+        self.node_query = QLineEdit()
+        self.node_query.setPlaceholderText("Найти раздел, тему или заметку…")
+        self.node_count = label("", "muted")
+        self.node_query.textChanged.connect(self.find_nodes)
+        tools.addWidget(self.node_query)
+        tools.addWidget(self.node_count)
+        tools.addWidget(button("Вся карта", self.map.overview))
+        tools.addWidget(button("100 %", self.map.resetTransform))
+        layout.addLayout(tools)
         self.map.moved.connect(self.move_node)
         row.addWidget(button("Сбросить расположение", self.reset_map))
         self.map.selected.connect(self.go_source)
@@ -482,17 +512,21 @@ class MainWindow(QMainWindow):
 
     def change_page(self, index):
         self.pages.setCurrentIndex(index)
-        if index == 1:
+        if index == 2:
             self.refresh_tasks()
-        elif index == 3:
+        elif index == 4:
             self.refresh_map()
-        elif index == 5:
+        elif index == 6:
             self.refresh_terms()
 
     def info(self, message):
+        if self.mini.isVisible():
+            self.mini.reject()
         QMessageBox.information(self, "СтеноГраф", message)
 
     def error(self, message):
+        if self.mini.isVisible():
+            self.mini.reject()
         self.statusBar().showMessage(message)
         QMessageBox.warning(self, "Нужна проверка", message)
 
@@ -502,12 +536,35 @@ class MainWindow(QMainWindow):
             return False
         return True
 
+    def today_meeting(self):
+        self.nav.setCurrentRow(1)
+        if self.record_epoch is None:
+            self.new_meeting()
+
+    def open_today_task(self, tid):
+        rows = self.db.rows("SELECT * FROM tasks WHERE id=?", (tid,))
+        if rows:
+            self.edit_task(rows[0])
+
+    def sample_levels(self):
+        level = max(self.mic_level.value(), self.system_level.value())
+        self.wave.push(level)
+        self.mini.wave.push(level)
+
+    def show_mini(self):
+        if not self.require_meeting():
+            return
+        self.mini.sync()
+        self.mini.show()
+        self.hide()
+
     def new_meeting(self):
         if any(c.isRunning() for c in self.captures):
             return self.info("Остановите запись перед созданием другой встречи.")
         title, ok = QInputDialog.getText(self, "Новая встреча", "Название:", text="Встреча " + datetime.now().strftime("%d.%m %H:%M"))
         if ok and title.strip():
             self.mid = self.db.new_meeting(title)
+            self.elapsed.setText("00:00:00")
             self.refresh_meetings()
 
     def refresh_meetings(self):
@@ -527,6 +584,9 @@ class MainWindow(QMainWindow):
     def select_meeting(self, current, previous=None):
         if current:
             self.mid = current.data(Qt.ItemDataRole.UserRole)
+            self.wave.samples.clear()
+            self.wave.update()
+            self.mini.wave.samples.clear()
             self.refresh_current()
 
     def refresh_current(self):
@@ -534,7 +594,11 @@ class MainWindow(QMainWindow):
             return
         meeting = self.db.rows("SELECT * FROM meetings WHERE id=?", (self.mid,))[0]
         self.meeting_title.setText(meeting["title"])
+        if self.record_epoch is None:
+            duration = self.db.rows("SELECT MAX(offset+duration) AS total FROM chunks WHERE meeting_id=?", (self.mid,))
+            self.elapsed.setText(clock(duration[0]["total"] or 0))
         segments = self.db.segments(self.mid)
+        self.transcript.speakers = {key: i for i, key in enumerate(dict.fromkeys(s["source"] for s in segments))}
         fill_table(self.transcript, [(s["id"], "—" if s["source"] == "Импорт текста" else clock(s["start"]), s["source"], s["text"]) for s in segments])
         self.transcript.scrollToBottom()
         report = self.db.latest_report(self.mid)
@@ -600,6 +664,10 @@ class MainWindow(QMainWindow):
             return
         offsets = self.db.rows("SELECT MAX(offset+duration) AS last FROM chunks WHERE meeting_id=?", (self.mid,))
         self.capture_failed = False
+        self.wave_timer.start(100)
+        self.wave.samples.clear()
+        self.mini.wave.samples.clear()
+        self.today.new.setText("К записи")
         self.ready_sources = set()
         self.record_button.setText("Подключение…")
         self.record_epoch = time.monotonic() - (offsets[0]["last"] or 0)
@@ -635,6 +703,8 @@ class MainWindow(QMainWindow):
     def capture_error(self, message):
         self.capture_failed = True
         self.stop_recording()
+        if self.mini.isVisible():
+            self.mini.reject()
         self.error(message)
 
     def stop_recording(self):
@@ -647,12 +717,16 @@ class MainWindow(QMainWindow):
         if any(c.isRunning() for c in self.captures):
             return
         self.record_epoch = None
+        self.wave_timer.stop()
+        self.today.new.setText("+  Новая встреча")
+        self.today.state.setText("Запись с микрофона и звук онлайн-встречи")
         self.record_button.setText("● Записать")
         self.record_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.record_controls.setEnabled(True)
         self.meeting_list.setEnabled(True)
         self.analyze_button.setEnabled(True)
+        self.mini.sync()
         if self.capture_failed:
             self.queue_label.setText("Сбой записи. Проверьте устройства и сохранённые фрагменты.")
             return
@@ -773,6 +847,8 @@ class MainWindow(QMainWindow):
             self.error(str(exc))
 
     def refresh_tasks(self, *_):
+        if self.today.isVisible():
+            self.today.refresh()
         self.task_rows = self.db.rows("SELECT * FROM tasks ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,due,id DESC")
         if self.task_filter.currentData():
             self.task_rows = [t for t in self.task_rows if t["state"] == self.task_filter.currentData()]
@@ -786,11 +862,11 @@ class MainWindow(QMainWindow):
         if row >= 0:
             self.edit_task(self.task_rows[row])
 
-    def edit_task(self, task=None):
+    def edit_task(self, task=None, standalone=False):
         dialog = TaskDialog(self, task)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             try:
-                self.db.save_task(task["id"] if task else None, task["meeting_id"] if task else self.mid, **dialog.values())
+                self.db.save_task(task["id"] if task else None, task["meeting_id"] if task else (None if standalone else self.mid), **dialog.values())
                 self.refresh_tasks()
             except ValueError as exc:
                 self.error(str(exc))
@@ -866,7 +942,7 @@ class MainWindow(QMainWindow):
                 self.edit_task(rows[0])
             return
         if item["kind"] == "note":
-            self.nav.setCurrentRow(3)
+            self.nav.setCurrentRow(4)
             self.edit_map_note(item["ref_id"])
             return
         if item["meeting_id"]:
@@ -882,7 +958,7 @@ class MainWindow(QMainWindow):
             return self.info("Сначала остановите текущую запись.")
         self.mid = mid
         self.refresh_meetings()
-        self.nav.setCurrentRow(0)
+        self.nav.setCurrentRow(1)
         self.tabs.setCurrentIndex(0)
         for row in range(self.transcript.rowCount()):
             if int(self.transcript.item(row, 0).text()) == sid:
@@ -895,6 +971,12 @@ class MainWindow(QMainWindow):
         positions = {r["node"]: (r["x"], r["y"]) for r in self.db.rows(
             "SELECT * FROM positions WHERE scope=?", (self.map_scope,))}
         self.map.load(mindmap_data(self.db, self.map_scope or None), positions)
+
+        self.find_nodes(self.node_query.text())
+
+    def find_nodes(self, text):
+        count = self.map.locate(text)
+        self.node_count.setText(f"Найдено: {count}" if text.strip() else "")
 
     def move_node(self, key, x, y):
         self.db.execute("INSERT OR REPLACE INTO positions VALUES(?,?,?,?)", (self.map_scope, key, x, y))
@@ -1112,6 +1194,9 @@ class MainWindow(QMainWindow):
     def tick(self):
         if self.record_epoch:
             self.elapsed.setText(clock(time.monotonic() - self.record_epoch))
+            self.today.state.setText(self.record_button.text()+"   ·   "+self.elapsed.text())
+        if self.mini.isVisible():
+            self.mini.sync()
         self.maintenance_ticks += 1
         if self.maintenance_ticks == 1 or self.maintenance_ticks % 60 == 0:
             protected = {c.mid for c in self.captures if c.isRunning()}
@@ -1150,6 +1235,7 @@ class MainWindow(QMainWindow):
 
     def quit_app(self):
         self.quitting = True
+        self.mini.hide()
         self.stop_recording()
         if self.transcriber:
             self.transcriber.stop()

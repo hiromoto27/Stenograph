@@ -42,6 +42,18 @@ QScrollBar:vertical { background:#152034; width:11px; }
 QScrollBar::handle:vertical { background:#435571; border-radius:4px; min-height:30px; }
 QGroupBox { border:1px solid #34445f; border-radius:8px; margin-top:15px; padding:14px; }
 QGroupBox::title { subcontrol-origin:margin; padding:0 8px; color:#b8c8df; }
+QLabel {background: transparent;}
+QWidget#card {background:#1b263b; border:1px solid #2b3954; border-radius:14px;}
+QLabel#heroTitle {font-size:27px;font-weight:700;color:white;}
+QLabel#heroText {color:#ced5ff;}
+QLabel#section {font-size:17px;font-weight:600;padding:6px 0;}
+QPushButton#primary:hover {background:#877afd;}
+QPushButton#primary:disabled {background:#3d4066;color:#c1cae1;}
+QPushButton#stop:disabled {background:#282a3e;color:#a6a7c0;border-color:#393c53;}
+QListWidget::item:hover {background:#243452;}
+QListWidget {background:#172237; border-radius:14px;}
+QListWidget::item:selected {background:#373566; color:#f2efff;}
+QGroupBox {background:#172237; border:1px solid #2c3850; border-radius:13px;}
 QToolTip { color:#142031; background:#ecf1f9; border:0; }
 """
 
@@ -154,6 +166,16 @@ class TaskDialog(QDialog):
 
 
 class MapBox(QGraphicsRectItem):
+    match = False
+
+    def paint(self, painter, option, widget=None):
+        painter.setBrush(self.brush())
+        painter.setPen(QPen(QColor("#ffcc72"), 3) if self.match else self.pen())
+        painter.drawRoundedRect(self.rect(), 12, 12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.pen().color())
+        painter.drawRoundedRect(5, 14, 4, int(self.rect().height()-28), 2, 2)
+
     def itemChange(self, change, value):
         if change == self.GraphicsItemChange.ItemPositionHasChanged:
             for update in self.redraw:
@@ -175,7 +197,35 @@ class MindMap(QGraphicsView):
         self.setScene(QGraphicsScene(self))
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setBackgroundBrush(QColor("#111b2a"))
+        self.setBackgroundBrush(QColor("#101929"))
+
+    def drawBackground(self, painter, rect):
+        super().drawBackground(painter, rect)
+        painter.setPen(QPen(QColor("#2b3952"), 2))
+        step = 26 if self.transform().m11() > .55 else 78
+        for x in range(int(rect.left())//step*step, int(rect.right()), step):
+            for y in range(int(rect.top())//step*step, int(rect.bottom()), step):
+                painter.drawPoint(x, y)
+
+    def locate(self, text):
+        query = text.strip().casefold()
+        matches = []
+        for box in self.scene().items():
+            if isinstance(box, MapBox):
+                box.match = bool(query and query in box.title.casefold())
+                box.update()
+                if box.match:
+                    matches.append(box)
+        if matches:
+            self.centerOn(matches[-1])
+        return len(matches)
+
+    def overview(self):
+        self.fitInView(self.scene().itemsBoundingRect().adjusted(-30, -30, 30, 30),
+                       Qt.AspectRatioMode.KeepAspectRatio)
+        if self.transform().m11() > 1:
+            self.resetTransform()
+
 
     def node(self, x, y, text, color, data=None, width=240):
         label = self.scene().addText(textwrap.fill(text, max(22, width // 8)), QFont("Segoe UI", 11))
@@ -183,6 +233,7 @@ class MindMap(QGraphicsView):
         label.setDefaultTextColor(QColor("#e9eef9"))
         height = max(58, label.boundingRect().height() + 22)
         rect = MapBox(0, 0, width, height)
+        rect.title = text
         rect.view, rect.redraw = self, []
         identity = data if data and data[0] == "note" else (self.branch, data, text)
         rect.key = hashlib.sha256(repr(identity).encode()).hexdigest()
@@ -202,10 +253,15 @@ class MindMap(QGraphicsView):
     moved = Signal(str, float, float)
 
     def edge(self, a, b, color):
-        line = self.scene().addLine(0, 0, 0, 0, QPen(QColor(color), 1.5))
+        line = self.scene().addPath(QPainterPath(), QPen(QColor(color), 2))
         line.setZValue(-2)
         def redraw():
-            line.setLine(a[0].x()+a[2], a[0].y()+a[3]/2, b[0].x(), b[0].y()+b[3]/2)
+            x, y = a[0].x()+a[2], a[0].y()+a[3]/2
+            end, bottom = b[0].x(), b[0].y()+b[3]/2
+            path = QPainterPath()
+            path.moveTo(x, y)
+            path.cubicTo((x+end)/2, y, (x+end)/2, bottom, end, bottom)
+            line.setPath(path)
         a[0].redraw.append(redraw)
         b[0].redraw.append(redraw)
         redraw()
@@ -276,7 +332,7 @@ class MindMap(QGraphicsView):
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             scale = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
-            if 0.2 < self.transform().m11() * scale < 3:
+            if .01 < self.transform().m11() * scale < 3 or (scale > 1 and self.transform().m11() < .01):
                 self.scale(scale, scale)
             event.accept()
         else:

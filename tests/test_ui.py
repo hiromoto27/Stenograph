@@ -27,7 +27,7 @@ def test_desktop_flow_without_network_or_models(tmp_path):
     window.query.setText("инструкц")
     window.search()
     assert window.search_results.rowCount() >= 1
-    window.nav.setCurrentRow(3)
+    window.nav.setCurrentRow(4)
     assert len(window.map.scene().items()) > 3
     window.go_source(window.mid, source["id"])
     assert window.transcript.currentRow() == 0
@@ -96,5 +96,38 @@ def test_speech_switch_and_device_failure(tmp_path):
     assert w.language.currentData() == 'en'
     w.timer.stop()
     w.tray.hide()
+    w.deleteLater()
+    app.processEvents()
+
+
+def test_visible_dashboard_mini_and_map(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    w = MainWindow(tmp_path, scan_hardware=False)
+    m = w.db.new_meeting("Новая встреча")
+    w.db.save_task(None, m, "Проверка", "", "", "2022-01-01T10:00:00+00:00", None, "open")
+    w.db.add_text(m, "Договорились подготовить отчёт.")
+    w.db.save_note(None, m, "Группа", "Подготовка", "Проверить отчёт")
+    w.show()
+    app.processEvents()
+    assert [n.text() for n in w.today.counts] == ["0", "1", "0", "1"]
+    assert not w.grab().isNull()
+    w.today.meetings.itemActivated.emit(w.today.meetings.item(0))
+    assert w.mid == m and w.transcript.isVisible()
+    w.set_level("Микрофон", 55)
+    w.sample_levels()
+    assert not w.grab().isNull()
+    w.show_mini()
+    assert w.mini.isVisible() and not w.isVisible()
+    assert w.mini.wave.samples[-1] == 55 and not w.mini.grab().isNull()
+    w.mini.close()
+    assert w.isVisible()
+    w.nav.setCurrentRow(4)
+    w.node_query.setText("ОТЧЁТ")
+    assert w.node_count.text() == "Найдено: 1"
+    w.map.overview()
+    assert not w.grab().isNull()
+    w.timer.stop()
+    w.tray.hide()
+    w.hide()
     w.deleteLater()
     app.processEvents()
