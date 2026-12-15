@@ -66,7 +66,7 @@ class Capture(QThread):
                             out.setnchannels(channels)
                             out.setsampwidth(2)
                             out.setframerate(rate)
-                            while count < rate * self.seconds and not self.stop_event.is_set():
+                            while count < rate * min(self.seconds, 20) and not self.stop_event.is_set():
                                 # Overflow raises an explicit error instead of silently omitting audio.
                                 raw = stream.read(frames)
                                 out.writeframes(raw)
@@ -75,6 +75,9 @@ class Capture(QThread):
                                 rms = float(np.sqrt(np.mean(sample * sample))) if len(sample) else 0
                                 dbfs = 20 * math.log10(max(rms, 1e-6))
                                 self.level.emit(self.source, int(max(0, min(100, (dbfs + 60) / 60 * 100))))
+                                # End on a quiet 100 ms frame near the limit.
+                                if count >= rate * (min(self.seconds, 20) - 1) and dbfs < -40:
+                                    break
                     finally:
                         if count:
                             self.db.add_chunk(self.mid, self.source, path, offset, count / rate)
@@ -137,6 +140,13 @@ class Transcriber(QThread):
                 model = WhisperModel(str(path.resolve()), device=self.settings.device,
                                      compute_type=self.settings.compute_type, cpu_threads=self.settings.cpu_threads,
                                      local_files_only=True, num_workers=1)
+            voices = None
+            if self.settings.voices:
+                from .voices import Voices, MODEL
+                try:
+                    voices = Voices(self.db.path.parent / "models" / MODEL)
+                except Exception as exc:
+                    self.error.emit(f"Разделение голосов недоступно: {exc}. Продолжаю без меток.")
             self.status.emit("Распознавание готово")
             while not self.stop_event.is_set():
                 pending = self.db.rows("SELECT * FROM chunks WHERE state='pending' ORDER BY id LIMIT 1")
@@ -149,18 +159,28 @@ class Transcriber(QThread):
                     with wave.open(chunk["path"]) as audio:
                         samples = pcm_to_float(audio.readframes(audio.getnframes()), audio.getnchannels(), audio.getframerate())
                     terms = self.db.rows("SELECT * FROM terms ORDER BY uses DESC,wrong LIMIT 100")
-                    if giga:
-                        result = model.segments(samples)
-                    else:
-                        prompt = ", ".join(t["correct"] for t in terms)[:1000]
-                        result, _ = model.transcribe(samples, language=self.settings.language or None,
-                                                     beam_size=1, vad_filter=True, condition_on_previous_text=False,
-                                                     initial_prompt=prompt or None)
                     segments = []
-                    for segment in result:
-                        if segment.text.strip():
-                            segments.append((chunk["offset"] + segment.start, chunk["offset"] + segment.end,
-                                             segment.text.strip(), apply_terms(segment.text.strip(), terms)))
+                    from .voices import turns
+                    ranges = turns(samples) if voices else [(0, len(samples))]
+                    for begin, end in ranges:
+                        block = samples[begin:end]
+                        if giga:
+                            result = model.segments(block)
+                        else:
+                            prompt = ", ".join(t["correct"] for t in terms)[:1000]
+                            result, _ = model.transcribe(block, language=self.settings.language or None,
+                                                         beam_size=1, vad_filter=True, condition_on_previous_text=False,
+                                                         initial_prompt=prompt or None)
+                        source = chunk["source"]
+                        offset = chunk["offset"] + begin/16000
+                        for segment in result:
+                            text = segment.text.strip()
+                            if text:
+                                if voices:
+                                    clip = block[int(segment.start*16000):int(segment.end*16000)]
+                                    source = voices.label(chunk["meeting_id"], chunk["source"], clip)
+                                segments.append((offset + segment.start, offset + segment.end,
+                                                 text, apply_terms(text, terms), source))
                     self.db.complete_chunk(chunk, segments)
                     ratio = (time.monotonic() - started) / max(chunk["duration"], 0.01)
                     queued = self.db.rows("SELECT COUNT(*) AS n FROM chunks WHERE state='pending'")[0]["n"]

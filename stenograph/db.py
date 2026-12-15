@@ -77,6 +77,13 @@ class Database:
                   INSERT INTO search_fts(search_fts,rowid,title,body,topic)
                   VALUES('delete',old.id,old.title,old.body,old.topic);
                   INSERT INTO search_fts(rowid,title,body,topic) VALUES(new.id,new.title,new.body,new.topic); END;
+                CREATE TABLE IF NOT EXISTS vectors(
+                  doc INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                  model TEXT NOT NULL, vector BLOB NOT NULL);
+                CREATE TRIGGER IF NOT EXISTS invalidate_vector AFTER UPDATE ON documents BEGIN
+                  DELETE FROM vectors WHERE doc=old.id; END;
+                CREATE TABLE IF NOT EXISTS positions(
+                  scope INTEGER, node TEXT, x REAL, y REAL, PRIMARY KEY(scope,node));
                 CREATE TABLE IF NOT EXISTS deleted_tasks(dedup TEXT PRIMARY KEY, deleted TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS map_notes(
                   id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id INTEGER REFERENCES meetings(id),
@@ -141,10 +148,11 @@ class Database:
             # A chunk's transcript and done state commit together, even across a crash/retry.
             if db.execute("SELECT state FROM chunks WHERE id=?", (chunk["id"],)).fetchone()[0] == "done":
                 return
-            for start, end, original, corrected in segments:
+            for start, end, original, corrected, *labels in segments:
+                source = labels[0] if labels else chunk["source"]
                 sid = db.execute("""INSERT INTO segments(meeting_id,chunk_id,source,start,end,original,text)
-                    VALUES(?,?,?,?,?,?,?)""", (chunk["meeting_id"], chunk["id"], chunk["source"], start, end, original, corrected)).lastrowid
-                self.index(db, "segment", sid, chunk["meeting_id"], chunk["source"], corrected)
+                    VALUES(?,?,?,?,?,?,?)""", (chunk["meeting_id"], chunk["id"], source, start, end, original, corrected)).lastrowid
+                self.index(db, "segment", sid, chunk["meeting_id"], source, corrected)
             db.execute("UPDATE chunks SET state='done',error='' WHERE id=?", (chunk["id"],))
 
     def add_text(self, mid, text):
@@ -182,10 +190,14 @@ class Database:
                 key = hashlib.sha256(f"{mid}|{norm(task['title'])}|{task['source_id']}".encode()).hexdigest()
                 if db.execute("SELECT 1 FROM deleted_tasks WHERE dedup=?", (key,)).fetchone():
                     continue
+                context = task["context"]
+                deadline = task.get("deadline_text", "").strip()
+                if deadline and norm(deadline) in norm(task["quote"]):
+                    context = (context + "\nСрок из разговора: " + deadline).strip()
                 cur = db.execute("""INSERT OR IGNORE INTO tasks(meeting_id,title,context,owner,source_id,quote,dedup)
-                    VALUES(?,?,?,?,?,?,?)""", (mid, task["title"], task["context"], task["owner"], task["source_id"], task["quote"], key))
+                    VALUES(?,?,?,?,?,?,?)""", (mid, task["title"], context, task["owner"], task["source_id"], task["quote"], key))
                 if cur.rowcount:
-                    self.index(db, "task", cur.lastrowid, mid, task["title"], task["context"] + " " + task["quote"])
+                    self.index(db, "task", cur.lastrowid, mid, task["title"], context + " " + task["quote"])
             return rid
 
     def latest_report(self, mid):

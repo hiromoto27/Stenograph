@@ -29,6 +29,14 @@ def main():
         lock.unlock()
         return 1
     try:
+        if "--self-test" in sys.argv:
+            import onnx_asr  # noqa: F401
+            import onnxruntime  # noqa: F401
+            from faster_whisper import WhisperModel  # noqa: F401
+            window = MainWindow(root, scan_hardware=False)
+            window.timer.stop()
+            window.tray.hide()
+            return 0
         window = MainWindow(root)
         window.show()
         return app.exec()

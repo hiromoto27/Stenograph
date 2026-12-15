@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import textwrap
 from datetime import datetime, timezone
 
@@ -7,7 +8,7 @@ from PySide6.QtCore import QDateTime, QTime, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPainterPath
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox, QFormLayout,
-    QGraphicsScene, QGraphicsView, QLabel, QLineEdit, QPlainTextEdit,
+    QGraphicsRectItem, QGraphicsScene, QGraphicsView, QLabel, QLineEdit, QPlainTextEdit,
     QHBoxLayout, QVBoxLayout, QPushButton, QMessageBox, QListWidget,
 )
 
@@ -152,6 +153,18 @@ class TaskDialog(QDialog):
                     reminder=iso(self.reminder) if self.reminder_check.isChecked() else None)
 
 
+class MapBox(QGraphicsRectItem):
+    def itemChange(self, change, value):
+        if change == self.GraphicsItemChange.ItemPositionHasChanged:
+            for update in self.redraw:
+                update()
+        return super().itemChange(change, value)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.view.moved.emit(self.key, self.x(), self.y())
+
+
 class MindMap(QGraphicsView):
     selected = Signal(int, int)
     edit_note = Signal(int)
@@ -169,19 +182,37 @@ class MindMap(QGraphicsView):
         label.setTextWidth(width - 24)
         label.setDefaultTextColor(QColor("#e9eef9"))
         height = max(58, label.boundingRect().height() + 22)
-        rect = self.scene().addRect(x, y, width, height, QPen(QColor(color)), QBrush(QColor("#1e2c42")))
-        rect.setZValue(-1)
-        label.setPos(x + 12, y + 8)
+        rect = MapBox(0, 0, width, height)
+        rect.view, rect.redraw = self, []
+        identity = data if data and data[0] == "note" else (self.branch, data, text)
+        rect.key = hashlib.sha256(repr(identity).encode()).hexdigest()
+        self.scene().addItem(rect)
+        rect.setPen(QPen(QColor(color)))
+        rect.setBrush(QBrush(QColor("#1e2c42")))
+        rect.setPos(*self.positions.get(rect.key, (x, y)))
+        rect.setFlags(rect.GraphicsItemFlag.ItemIsMovable | rect.GraphicsItemFlag.ItemSendsGeometryChanges)
+        label.setParentItem(rect)
+        label.setPos(12, 8)
+        label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         if data:
             rect.setData(0, data)
             label.setData(0, data)
-            label.setToolTip("Двойной щелчок — исходная реплика")
-        return (x, y, width, height)
+        return rect, y, width, height
+
+    moved = Signal(str, float, float)
 
     def edge(self, a, b, color):
-        self.scene().addLine(a[0]+a[2], a[1]+a[3]/2, b[0], b[1]+b[3]/2, QPen(QColor(color), 1.5)).setZValue(-2)
+        line = self.scene().addLine(0, 0, 0, 0, QPen(QColor(color), 1.5))
+        line.setZValue(-2)
+        def redraw():
+            line.setLine(a[0].x()+a[2], a[0].y()+a[3]/2, b[0].x(), b[0].y()+b[3]/2)
+        a[0].redraw.append(redraw)
+        b[0].redraw.append(redraw)
+        redraw()
 
-    def load(self, groups):
+    def load(self, groups, positions=None):
+        self.positions = positions or {}
+        self.branch = ()
         self.scene().clear()
         self.resetTransform()
         if not groups:
@@ -190,8 +221,10 @@ class MindMap(QGraphicsView):
         y = 0
         manual_nodes, links = {}, []
         for group in groups.values():
+            self.branch = (group["name"],)
             group_node = self.node(0, y, group["name"], "#9b8afc", width=210)
             for topic in group["topics"].values():
+                self.branch = (group["name"], topic["name"])
                 topic_node = self.node(285, y, topic["name"], "#6dace4")
                 self.edge(group_node, topic_node, "#665bbb")
                 topic_start = y
@@ -210,23 +243,35 @@ class MindMap(QGraphicsView):
             y += 32
         for index, link in enumerate(links):
             a, b = manual_nodes[link['source_id']], manual_nodes[link['target_id']]
-            ax, ay, bx, by = a[0]+a[2], a[1]+a[3]/2, b[0]+b[2], b[1]+b[3]/2
+            self.connect_notes(a, b, index, link)
+        self.scene().setSceneRect(self.scene().itemsBoundingRect().adjusted(-30, -30, 30, 30))
+
+    def connect_notes(self, a, b, index, link):
+        item = self.scene().addPath(QPainterPath(), QPen(QColor('#e2b56c'), 2))
+        item.setZValue(-1)
+        caption = self.scene().addText(link['label'])
+        caption.setDefaultTextColor(QColor('#e2b56c'))
+        for obj in (item, caption):
+            obj.setData(0, ('link', link['id']))
+            obj.setToolTip(link['label'] + ' · двойной щелчок — изменить связь')
+
+        def redraw():
+            ax, ay = a[0].x()+a[2], a[0].y()+a[3]/2
+            bx, by = b[0].x()+b[2], b[0].y()+b[3]/2
             lane = max(ax, bx) + 45 + index * 28
             path = QPainterPath()
             path.moveTo(ax, ay)
             path.lineTo(lane, ay)
             path.lineTo(lane, by)
             path.lineTo(bx, by)
-            item = self.scene().addPath(path, QPen(QColor('#e2b56c'), 2))
-            item.setData(0, ('link', link['id']))
-            item.setToolTip(link['label'] + ' · двойной щелчок — изменить связь')
-            self.scene().addLine(bx+9, by-5, bx, by, QPen(QColor('#e2b56c'), 2))
-            self.scene().addLine(bx+9, by+5, bx, by, QPen(QColor('#e2b56c'), 2))
-            caption = self.scene().addText(link['label'])
-            caption.setDefaultTextColor(QColor('#e2b56c'))
+            path.lineTo(bx+9, by-5)
+            path.moveTo(bx, by)
+            path.lineTo(bx+9, by+5)
+            item.setPath(path)
             caption.setPos(lane+5, (ay+by)/2)
-            caption.setData(0, ('link', link['id']))
-        self.scene().setSceneRect(self.scene().itemsBoundingRect().adjusted(-30, -30, 30, 30))
+        a[0].redraw.append(redraw)
+        b[0].redraw.append(redraw)
+        redraw()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

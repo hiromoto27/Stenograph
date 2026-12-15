@@ -80,7 +80,7 @@ class MainWindow(QMainWindow):
         self.db = Database(self.root / "knowledge.sqlite3")
         self.settings = Settings.load(self.root)
         self.mid = None
-        self.device_job = None
+        self.device_job = self.setup_job = self.search_job = None
         self.captures = []
         self.transcriber = None
         self.analysis = None
@@ -106,7 +106,7 @@ class MainWindow(QMainWindow):
         self.nav.addItems(["Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.2.1", "muted"))
+        side.addWidget(label("Версия 0.3.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -254,6 +254,9 @@ class MainWindow(QMainWindow):
         self.phrase = QCheckBox("Точная фраза")
         row.addWidget(self.query, 1)
         row.addWidget(self.phrase)
+        self.semantic = QCheckBox("По смыслу · Ollama")
+        self.semantic.toggled.connect(self.phrase.setDisabled)
+        row.addWidget(self.semantic)
         row.addWidget(button("Найти", self.search, True))
         layout.addLayout(row)
         self.search_results = table(["Тип", "Название", "Фрагмент"])
@@ -275,6 +278,8 @@ class MainWindow(QMainWindow):
         row.addWidget(button("Экспорт JSON", self.export_map))
         layout.addLayout(row)
         self.map = MindMap()
+        self.map.moved.connect(self.move_node)
+        row.addWidget(button("Сбросить расположение", self.reset_map))
         self.map.selected.connect(self.go_source)
         self.map.edit_note.connect(self.edit_map_note)
         self.map.edit_link.connect(self.edit_map_links)
@@ -294,6 +299,13 @@ class MainWindow(QMainWindow):
         model_row.addWidget(self.model_path)
         model_row.addWidget(button("Папка…", self.choose_model))
         form.addRow("Модель речи", model_row)
+        downloads = QHBoxLayout()
+        downloads.addWidget(button("Скачать GigaAM · 225 МБ", lambda: self.setup_model(False)))
+        downloads.addWidget(button("Скачать голоса · 29 МБ", lambda: self.setup_model(True)))
+        self.voices = QCheckBox("Различать голоса · β")
+        self.voices.setChecked(self.settings.voices)
+        downloads.addWidget(self.voices)
+        form.addRow(downloads)
         self.device = QComboBox()
         self.device.addItems(["cpu", "cuda"])
         self.device.setCurrentText(self.settings.device)
@@ -304,7 +316,7 @@ class MainWindow(QMainWindow):
         self.threads.setRange(1, 32)
         self.threads.setValue(self.settings.cpu_threads)
         self.chunk = QSpinBox()
-        self.chunk.setRange(3, 30)
+        self.chunk.setRange(3, 20)
         self.chunk.setSuffix(" сек")
         self.chunk.setValue(self.settings.chunk_seconds)
         self.language = QComboBox()
@@ -588,11 +600,14 @@ class MainWindow(QMainWindow):
             return
         offsets = self.db.rows("SELECT MAX(offset+duration) AS last FROM chunks WHERE meeting_id=?", (self.mid,))
         self.capture_failed = False
+        self.ready_sources = set()
+        self.record_button.setText("Подключение…")
         self.record_epoch = time.monotonic() - (offsets[0]["last"] or 0)
         self.captures = []
         for source, index in selected:
             if index is not None:
                 worker = Capture(self.db, self.root, self.mid, source, index, self.settings.chunk_seconds, self.record_epoch)
+                worker.ready.connect(self.source_ready)
                 worker.level.connect(self.set_level)
                 worker.error.connect(self.capture_error)
                 worker.finished.connect(self.capture_finished)
@@ -607,6 +622,12 @@ class MainWindow(QMainWindow):
             self.start_transcriber()
         else:
             self.queue_label.setText("Идёт запись без расшифровки. Подключите модель в разделе «Модели и компьютер».")
+
+    @Slot(str)
+    def source_ready(self, source):
+        self.ready_sources.add(source)
+        if self.record_epoch and len(self.ready_sources) == len(self.captures):
+            self.record_button.setText("● Идёт запись")
 
     def set_level(self, source, value):
         (self.mic_level if source == "Микрофон" else self.system_level).setValue(value)
@@ -626,6 +647,7 @@ class MainWindow(QMainWindow):
         if any(c.isRunning() for c in self.captures):
             return
         self.record_epoch = None
+        self.record_button.setText("● Записать")
         self.record_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.record_controls.setEnabled(True)
@@ -727,7 +749,14 @@ class MainWindow(QMainWindow):
                 rate, channels = audio.getframerate(), audio.getnchannels()
                 offset = 0
                 while True:
-                    raw = audio.readframes(rate * self.settings.chunk_seconds)
+                    raw = audio.readframes(rate * min(20, self.settings.chunk_seconds))
+                    if raw and audio.tell() < audio.getnframes():
+                        from .voices import quiet_cut
+                        import numpy as np
+                        samples = np.frombuffer(raw, dtype="<i2").reshape(-1, channels)
+                        cut = quiet_cut(samples.astype(np.float32)/32768, rate)
+                        audio.setpos(audio.tell() - len(samples) + cut)
+                        raw = raw[:cut * channels * 2]
                     if not raw:
                         break
                     path = folder / f"{uuid.uuid4().hex}.wav"
@@ -810,11 +839,32 @@ class MainWindow(QMainWindow):
             self.refresh_map()
 
     def search(self):
-        self.search_items = self.db.search(self.query.text(), self.phrase.isChecked())
+        if self.search_job and self.search_job.isRunning():
+            return
+        query = self.query.text().strip()
+        if self.semantic.isChecked() and query:
+            from .semantic import similar
+            self.statusBar().showMessage("Сравниваю по смыслу. Первый поиск создаёт локальный индекс…")
+            self.search_job = BackgroundCall(lambda: similar(self.db, query), self)
+            self.search_job.completed.connect(self.show_results)
+            self.search_job.error.connect(self.error)
+            self.search_job.start()
+            return
+        self.show_results(self.db.search(query, self.phrase.isChecked()))
+
+    @Slot(object)
+    def show_results(self, items):
+        self.search_items = items
+        self.statusBar().showMessage(f"Результатов: {len(items)}")
         fill_table(self.search_results, [(s["kind"], s["title"], s["body"][:450]) for s in self.search_items])
 
     def open_search(self, row, col):
         item = self.search_items[row]
+        if item["kind"] == "task":
+            rows = self.db.rows("SELECT * FROM tasks WHERE id=?", (item["ref_id"],))
+            if rows:
+                self.edit_task(rows[0])
+            return
         if item["kind"] == "note":
             self.nav.setCurrentRow(3)
             self.edit_map_note(item["ref_id"])
@@ -825,8 +875,7 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(1)
             elif item["kind"] == "shot":
                 self.tabs.setCurrentIndex(2)
-        elif item["kind"] == "task":
-            self.nav.setCurrentRow(1)
+
 
     def go_source(self, mid, sid):
         if any(c.isRunning() for c in self.captures):
@@ -842,12 +891,47 @@ class MainWindow(QMainWindow):
                 break
 
     def refresh_map(self, *_):
-        self.map.load(mindmap_data(self.db, None if self.map_all.isChecked() else self.mid))
+        self.map_scope = 0 if self.map_all.isChecked() else (self.mid or -1)
+        positions = {r["node"]: (r["x"], r["y"]) for r in self.db.rows(
+            "SELECT * FROM positions WHERE scope=?", (self.map_scope,))}
+        self.map.load(mindmap_data(self.db, self.map_scope or None), positions)
+
+    def move_node(self, key, x, y):
+        self.db.execute("INSERT OR REPLACE INTO positions VALUES(?,?,?,?)", (self.map_scope, key, x, y))
+        scene = self.map.scene()
+        scene.setSceneRect(scene.sceneRect().united(scene.itemsBoundingRect().adjusted(-30, -30, 30, 30)))
+
+    def reset_map(self):
+        self.db.execute("DELETE FROM positions WHERE scope=?", (self.map_scope,))
+        self.refresh_map()
 
     def export_map(self):
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт карты", "mindmap.json", "JSON (*.json)")
         if path:
             Path(path).write_text(json.dumps(mindmap_data(self.db, None if self.map_all.isChecked() else self.mid), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def setup_model(self, voice):
+        from .downloads import setup
+        if self.setup_job and self.setup_job.isRunning():
+            return self.info("Дождитесь завершения загрузки.")
+        if self.captures and any(c.isRunning() for c in self.captures):
+            return self.info("Сначала остановите запись.")
+        threads = self.threads.value()
+        self.statusBar().showMessage("Скачиваю и проверяю модель…")
+        self.setup_job = BackgroundCall(lambda: setup(self.root, voice, threads), self)
+        self.setup_job.completed.connect(self.model_ready)
+        self.setup_job.error.connect(self.error)
+        self.setup_job.start()
+
+    @Slot(object)
+    def model_ready(self, result):
+        if result == "voices":
+            self.voices.setChecked(True)
+        else:
+            self.giga_path.setText(result)
+            self.speech.setCurrentIndex(self.speech.findData("gigaam"))
+        self.statusBar().showMessage("Модель готова")
+        self.info("Модель проверена и выбрана. Нажмите «Сохранить настройки».")
 
     def backend_changed(self, *_):
         embedded = self.backend.currentData() == "embedded"
@@ -882,6 +966,7 @@ class MainWindow(QMainWindow):
         if self.transcriber and self.transcriber.isRunning():
             # Use the current recognizer until stopped; a restart picks up new settings.
             self.transcriber.stop()
+        self.settings.voices = self.voices.isChecked()
         self.settings.speech_backend = self.speech.currentData()
         self.settings.giga_path = self.giga_path.text().strip()
         self.settings.model_path = self.model_path.text().strip()
@@ -1045,7 +1130,7 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(task["title"], task["context"][:250], QSystemTrayIcon.MessageIcon.Information, 10000)
             dialog.show()
         if self.quitting:
-            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job) if x]
+            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job, self.setup_job, self.search_job) if x]
             if not any(w.isRunning() for w in workers):
                 self.timer.stop()
                 self.tray.hide()

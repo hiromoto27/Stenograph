@@ -36,11 +36,11 @@ class Stream:
         self.conn = conn
 
     def receive(self, timeout=10):
-        if not self.conn.poll(timeout):
-            raise RuntimeError('Устройство не отвечает. Проверьте параметры звука Windows.')
         try:
+            if not self.conn.poll(timeout):
+                raise RuntimeError('Устройство не отвечает. Проверьте параметры звука Windows.')
             result = self.conn.recv()
-        except EOFError as exc:
+        except (EOFError, OSError) as exc:
             raise RuntimeError('Сбой аудиодрайвера. Проверьте устройства Windows.') from exc
         if isinstance(result, dict):
             raise RuntimeError(result['error'])
