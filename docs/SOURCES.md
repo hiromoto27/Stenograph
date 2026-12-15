@@ -5,7 +5,9 @@
 | Компонент | Официальный источник | Использование |
 |---|---|---|
 | faster-whisper | https://github.com/SYSTRAN/faster-whisper | Локальная модель CTranslate2, int8, VAD, требования NVIDIA |
-| PyAudioWPatch | https://github.com/s0d3s/PyAudioWPatch | WASAPI loopback, перечисление устройств, Windows wheels |
+| GigaAM v3 | https://github.com/salute-developers/GigaAM | Русская речь |
+| ONNX ASR | https://github.com/istupakov/onnx-asr | Локальный движок |
+| SoundCard | https://github.com/bastibe/SoundCard | WASAPI и loopback |
 | Ollama structured outputs | https://docs.ollama.com/capabilities/structured-outputs | Передача JSON Schema и проверка структурированных ответов |
 | Ollama FAQ | https://docs.ollama.com/faq | Контекст, локальное исполнение, отдельные настройки сервера и обновлений |
 | Qwen3 4B | https://huggingface.co/Qwen/Qwen3-4B | Открытые веса и карточка модели |

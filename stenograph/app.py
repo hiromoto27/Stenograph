@@ -10,7 +10,7 @@ import wave
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QTimer, Qt, QUrl, Slot
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
         self.db = Database(self.root / "knowledge.sqlite3")
         self.settings = Settings.load(self.root)
         self.mid = None
+        self.device_job = None
         self.captures = []
         self.transcriber = None
         self.analysis = None
@@ -105,7 +106,7 @@ class MainWindow(QMainWindow):
         self.nav.addItems(["Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("0.2 · локальное пространство", "muted"))
+        side.addWidget(label("Версия 0.2.1", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -129,7 +130,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Восстановлено фрагментов: {count}. Ошибок: {len(errors)}")
         if scan_hardware:
             QTimer.singleShot(50, self.scan_pc)
-        QTimer.singleShot(100, self.refresh_devices)
+            QTimer.singleShot(100, self.refresh_devices)
 
     def page(self, title, subtitle):
         page = QWidget()
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
         self.record_controls = inputs
         actions = QHBoxLayout()
         self.record_button = button("● Записать", self.start_recording, True)
+        self.record_button.setEnabled(False)
         self.stop_button = button("■ Стоп", self.stop_recording)
         self.stop_button.setObjectName("stop")
         self.stop_button.setEnabled(False)
@@ -282,6 +284,11 @@ class MainWindow(QMainWindow):
         layout = self.page("Модели и компьютер", "Подбор локальных компонентов. Оценки памяти предварительные; скорость проверяется на записи.")
         settings = QGroupBox("Распознавание и анализ")
         form = QFormLayout(settings)
+        self.speech = QComboBox()
+        self.speech.addItem("Whisper · несколько языков", "whisper")
+        self.speech.addItem("GigaAM v3 · русский · CPU INT8", "gigaam")
+        self.speech.setCurrentIndex(max(0, self.speech.findData(self.settings.speech_backend)))
+        form.addRow("Распознавание речи", self.speech)
         model_row = QHBoxLayout()
         self.model_path = QLineEdit(self.settings.model_path)
         model_row.addWidget(self.model_path)
@@ -304,7 +311,12 @@ class MainWindow(QMainWindow):
         for text, code in [("Русский", "ru"), ("English", "en"), ("Автоопределение", "")]:
             self.language.addItem(text, code)
         self.language.setCurrentIndex(max(0, self.language.findData(self.settings.language)))
-        form.addRow("Устройство", self.device)
+        self.giga_path = QLineEdit(self.settings.giga_path)
+        self.giga_path.setPlaceholderText("Запустите Подготовить-GigaAM.cmd")
+        model_row.insertWidget(1, self.giga_path)
+        self.speech.currentIndexChanged.connect(self.speech_changed)
+        self.speech_changed()
+        form.addRow("Устройство Whisper", self.device)
         self.backend = QComboBox()
         self.backend.addItem("Ollama — отдельная локальная программа", "ollama")
         self.backend.addItem("Встроенная модель — без Ollama", "embedded")
@@ -321,7 +333,7 @@ class MainWindow(QMainWindow):
         self.backend_changed()
         form.addRow("Потоки CPU", self.threads)
         form.addRow("Фрагмент речи", self.chunk)
-        form.addRow("Язык речи", self.language)
+        form.addRow("Язык Whisper", self.language)
         actions = QHBoxLayout()
         actions.addWidget(button("Сохранить настройки", self.save_settings, True))
         actions.addWidget(button("Определить ПК", self.scan_pc))
@@ -528,10 +540,27 @@ class MainWindow(QMainWindow):
         fill_table(self.shots, [(s["caption"], clock(s["at_seconds"])) for s in self.shot_rows])
 
     def refresh_devices(self):
-        if any(c.isRunning() for c in self.captures):
+        if self.quitting or any(c.isRunning() for c in self.captures):
             return
+        if self.device_job and self.device_job.isRunning():
+            return
+        self.record_button.setEnabled(False)
+        self.queue_label.setText("Проверяю устройства звука…")
+        self.device_job = BackgroundCall(devices, self)
+        self.device_job.completed.connect(self.devices_found, Qt.ConnectionType.QueuedConnection)
+        self.device_job.error.connect(self.device_error, Qt.ConnectionType.QueuedConnection)
+        self.device_job.start()
+
+    @Slot(str)
+    def device_error(self, message):
+        self.mic.clear()
+        self.system.clear()
+        self.record_button.setEnabled(False)
+        self.queue_label.setText(f"Запись недоступна: {message}. Можно импортировать WAV или текст.")
+
+    @Slot(object)
+    def devices_found(self, found):
         try:
-            found = devices()
             for box in (self.mic, self.system):
                 box.clear()
                 box.addItem("Не записывать", None)
@@ -541,10 +570,11 @@ class MainWindow(QMainWindow):
             for box, preferred in [(self.mic, self.settings.mic_name), (self.system, self.settings.loopback_name)]:
                 index = box.findText(preferred)
                 box.setCurrentIndex(index if index >= 0 else (1 if box is self.mic and box.count() > 1 else 0))
-            if not found:
-                self.queue_label.setText("Запись доступна на Windows. Здесь можно работать с импортом текста и WAV.")
+            self.record_button.setEnabled(bool(found))
+            self.queue_label.setText("Выберите источники записи." if found else
+                                     "Нет аудиоустройств. Можно импортировать WAV или текст.")
         except Exception as exc:
-            self.error(f"Не удалось получить устройства: {exc}")
+            self.device_error(str(exc))
 
     def start_recording(self):
         if not self.require_meeting():
@@ -557,6 +587,7 @@ class MainWindow(QMainWindow):
         if not self.save_settings(silent=True):
             return
         offsets = self.db.rows("SELECT MAX(offset+duration) AS last FROM chunks WHERE meeting_id=?", (self.mid,))
+        self.capture_failed = False
         self.record_epoch = time.monotonic() - (offsets[0]["last"] or 0)
         self.captures = []
         for source, index in selected:
@@ -572,7 +603,7 @@ class MainWindow(QMainWindow):
         self.record_controls.setEnabled(False)
         self.meeting_list.setEnabled(False)
         self.analyze_button.setEnabled(False)
-        if self.settings.model_path:
+        if self.settings.speech_path:
             self.start_transcriber()
         else:
             self.queue_label.setText("Идёт запись без расшифровки. Подключите модель в разделе «Модели и компьютер».")
@@ -581,6 +612,7 @@ class MainWindow(QMainWindow):
         (self.mic_level if source == "Микрофон" else self.system_level).setValue(value)
 
     def capture_error(self, message):
+        self.capture_failed = True
         self.stop_recording()
         self.error(message)
 
@@ -599,20 +631,30 @@ class MainWindow(QMainWindow):
         self.record_controls.setEnabled(True)
         self.meeting_list.setEnabled(True)
         self.analyze_button.setEnabled(True)
+        if self.capture_failed:
+            self.queue_label.setText("Сбой записи. Проверьте устройства и сохранённые фрагменты.")
+            return
         self.queue_label.setText("Запись сохранена. Ожидайте завершения очереди распознавания.")
 
+    @Slot(int)
+    def transcript_changed(self, mid):
+        if mid == self.mid and not self.quitting:
+            self.refresh_current()
+
     def start_transcriber(self):
+        if self.quitting:
+            return
         if self.analysis and self.analysis.isRunning():
             return self.info("Дождитесь завершения анализа.")
         if self.transcriber and self.transcriber.isRunning():
             if self.transcriber.stop_event.is_set():
                 QTimer.singleShot(400, self.start_transcriber)
             return
-        if not self.settings.model_path:
+        if not self.settings.speech_path:
             return self.info("Укажите локальную модель в разделе «Модели и компьютер».")
         self.db.execute("UPDATE chunks SET state='pending',error='' WHERE state='error'")
         self.transcriber = Transcriber(self.db, Settings(**vars(self.settings)))
-        self.transcriber.changed.connect(lambda mid: self.refresh_current() if mid == self.mid else None)
+        self.transcriber.changed.connect(self.transcript_changed, Qt.ConnectionType.QueuedConnection)
         self.transcriber.status.connect(self.queue_label.setText)
         self.transcriber.error.connect(self.error)
         self.transcriber.start()
@@ -818,10 +860,19 @@ class MainWindow(QMainWindow):
             self.gguf.setText(path)
             self.backend.setCurrentIndex(self.backend.findData("embedded"))
 
+    def speech_changed(self, *_):
+        giga = self.speech.currentData() == "gigaam"
+        self.model_path.setVisible(not giga)
+        self.giga_path.setVisible(giga)
+        self.device.setEnabled(not giga)
+        self.language.setEnabled(not giga)
+        self.chunk.setMaximum(20 if giga else 30)
+
     def choose_model(self):
-        path = QFileDialog.getExistingDirectory(self, "Папка модели faster-whisper")
+        path = QFileDialog.getExistingDirectory(self, "Папка модели речи")
         if path:
-            self.model_path.setText(path)
+            field = self.giga_path if self.speech.currentData() == "gigaam" else self.model_path
+            field.setText(path)
 
     def save_settings(self, checked=False, silent=False):
         if any(c.isRunning() for c in self.captures):
@@ -831,6 +882,8 @@ class MainWindow(QMainWindow):
         if self.transcriber and self.transcriber.isRunning():
             # Use the current recognizer until stopped; a restart picks up new settings.
             self.transcriber.stop()
+        self.settings.speech_backend = self.speech.currentData()
+        self.settings.giga_path = self.giga_path.text().strip()
         self.settings.model_path = self.model_path.text().strip()
         self.settings.device = self.device.currentText()
         self.settings.compute_type = "int8_float16" if self.settings.device == "cuda" else "int8"
@@ -840,8 +893,9 @@ class MainWindow(QMainWindow):
         self.settings.language = self.language.currentData()
         self.settings.cpu_threads = self.threads.value()
         self.settings.chunk_seconds = self.chunk.value()
-        self.settings.mic_name = self.mic.currentText()
-        self.settings.loopback_name = self.system.currentText()
+        if self.mic.count() and self.system.count():
+            self.settings.mic_name = self.mic.currentText()
+            self.settings.loopback_name = self.system.currentText()
         self.settings.save(self.root)
         if not silent:
             self.info("Настройки сохранены. Для обработки нажмите «Распознать очередь» после остановки предыдущего распознавания.")
@@ -991,7 +1045,7 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(task["title"], task["context"][:250], QSystemTrayIcon.MessageIcon.Information, 10000)
             dialog.show()
         if self.quitting:
-            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job) if x]
+            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job) if x]
             if not any(w.isRunning() for w in workers):
                 self.timer.stop()
                 self.tray.hide()

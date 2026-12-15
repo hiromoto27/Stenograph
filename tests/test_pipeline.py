@@ -1,5 +1,4 @@
-import sys
-import types
+from contextlib import nullcontext
 import wave
 
 import pytest
@@ -18,38 +17,19 @@ def test_capture_stop_flushes_final_short_chunk(tmp_path, monkeypatch):
     class FakeStream:
         calls = 0
 
-        def read(self, frames, exception_on_overflow):
+        def read(self, frames):
             self.calls += 1
             if self.calls == 2:
                 capture.stop()
-            return bytes(frames * 2)
+            return bytes(frames * 4)
 
-        def stop_stream(self):
-            pass
-
-        def close(self):
-            pass
-
-    class FakeAudio:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def get_device_info_by_index(self, index):
-            return {"maxInputChannels": 1, "defaultSampleRate": 16000}
-
-        def open(self, **kwargs):
-            return FakeStream()
-
-    monkeypatch.setitem(sys.modules, "pyaudiowpatch", types.SimpleNamespace(PyAudio=FakeAudio, paInt16=8))
+    monkeypatch.setattr("stenograph.audio.audio_process", lambda device: nullcontext(FakeStream()))
     capture.run()
     chunks = db.rows("SELECT * FROM chunks")
     assert len(chunks) == 1
     assert chunks[0]["duration"] == pytest.approx(0.2)
     with wave.open(chunks[0]["path"]) as recorded:
-        assert recorded.getnframes() == 3200
+        assert recorded.getnframes() == 9600
 
 
 def test_analysis_failure_on_later_batch_leaves_no_partial_report(tmp_path, monkeypatch):

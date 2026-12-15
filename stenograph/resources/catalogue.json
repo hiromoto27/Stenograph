@@ -1,5 +1,19 @@
 [
   {
+    "id": "gigaam-v3-e2e-ctc",
+    "name": "GigaAM v3 E2E CTC · INT8",
+    "kind": "Речь",
+    "license": "MIT",
+    "ram_gb": 8,
+    "working_gb": 2,
+    "disk_gb": 1,
+    "vram_gb": 0,
+    "status": "Встроен",
+    "url": "https://huggingface.co/istupakov/gigaam-v3-onnx",
+    "action": "Подготовить-GigaAM.cmd",
+    "description": "Русская речь с пунктуацией, CPU. После загрузки ~225 МБ работает офлайн. Оценка памяти предварительная."
+  },
+  {
     "id": "whisper-base",
     "name": "Whisper base · faster-whisper",
     "kind": "Речь",

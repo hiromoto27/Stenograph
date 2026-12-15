@@ -4,6 +4,8 @@ from .config import data_root, enforce_offline
 
 
 def main():
+    from multiprocessing import freeze_support
+    freeze_support()
     enforce_offline()
     from PySide6.QtCore import QLockFile
     from PySide6.QtWidgets import QApplication, QMessageBox

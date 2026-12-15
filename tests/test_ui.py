@@ -73,3 +73,28 @@ def test_manual_links_dialog_and_reminder_actions(tmp_path):
     window.hide()
     window.deleteLater()
     app.processEvents()
+
+
+def test_speech_switch_and_device_failure(tmp_path):
+    from stenograph.config import Settings
+    app = QApplication.instance() or QApplication([])
+    Settings(model_path='Whisper', giga_path='Giga', language='en').save(tmp_path)
+    w = MainWindow(tmp_path, scan_hardware=False)
+    w.device_error('Сбой')
+    assert not w.record_button.isEnabled() and 'WAV' in w.queue_label.text()
+    w.devices_found([dict(name='Динамики', index='speaker', api='WASAPI', loopback=True),
+                     dict(name='Гарнитура', index='headset', api='WASAPI', loopback=False)])
+    assert w.record_button.isEnabled() and w.mic.currentData() == 'headset'
+    assert w.system.itemData(1) == 'speaker'
+    w.speech.setCurrentIndex(w.speech.findData('gigaam'))
+    assert w.save_settings(silent=True)
+    assert Settings.load(tmp_path).speech_path == 'Giga'
+    assert not w.language.isEnabled()
+    w.speech.setCurrentIndex(w.speech.findData('whisper'))
+    assert w.save_settings(silent=True)
+    assert Settings.load(tmp_path).speech_path == 'Whisper'
+    assert w.language.currentData() == 'en'
+    w.timer.stop()
+    w.tray.hide()
+    w.deleteLater()
+    app.processEvents()

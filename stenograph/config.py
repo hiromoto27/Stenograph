@@ -15,6 +15,8 @@ def data_root() -> Path:
 
 @dataclass
 class Settings:
+    speech_backend: str = "whisper"
+    giga_path: str = ""
     model_path: str = ""
     device: str = "cpu"
     compute_type: str = "int8"
@@ -29,6 +31,10 @@ class Settings:
     update_subdir: str = ""
     mic_name: str = ""
     loopback_name: str = ""
+
+    @property
+    def speech_path(self):
+        return self.giga_path if self.speech_backend == "gigaam" else self.model_path
 
     @classmethod
     def load(cls, root: Path) -> "Settings":

@@ -1,7 +1,7 @@
 from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 datas, binaries, hiddenimports = [], [], []
-for package in ['faster_whisper', 'ctranslate2', 'tokenizers', 'pyaudiowpatch']:
+for package in ['faster_whisper', 'ctranslate2', 'tokenizers', 'soundcard', 'onnx_asr']:
     data, binary, hidden = collect_all(package)
     datas += data
     binaries += binary

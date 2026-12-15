@@ -121,7 +121,7 @@ def install(selected, report, run):
         raise RuntimeError('Окружение не создано или его Python не запускается. Смотрите исходную ошибку выше.')
     report('[2/2] Устанавливаю зависимости. Первый запуск требует интернета; окно не закрывайте.')
     run([str(env_python), '-m', 'pip', 'install', '--disable-pip-version-check', '-e', str(ROOT)])
-    report('\nГОТОВО. Для распознавания запустите «Подготовить-речь.cmd», затем «Запустить.cmd».')
+    report('\nГОТОВО. Для русского языка: «Подготовить-GigaAM.cmd». Для Whisper: «Подготовить-речь.cmd». Затем «Запустить.cmd».')
 
 
 def main():

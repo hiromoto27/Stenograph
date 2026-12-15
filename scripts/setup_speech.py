@@ -19,7 +19,8 @@ def main():
         settings = Settings.load(folder)
         if not settings.model_path or not (Path(settings.model_path) / 'model.bin').is_file():
             settings.model_path = str(root / 'models/faster-whisper-base')
-            settings.save(folder)
+        settings.speech_backend = "whisper"
+        settings.save(folder)
         print('ГОТОВО. Модель речи выбрана. Теперь откройте Запустить.cmd.')
     finally:
         lock.unlock()

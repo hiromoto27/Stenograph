@@ -14,6 +14,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 from scipy.signal import resample_poly
 
+from .wasapi import audio_process
 from .config import enforce_offline
 from .intelligence import apply_terms
 
@@ -21,16 +22,8 @@ from .intelligence import apply_terms
 def devices():
     if platform.system() != "Windows":
         return []
-    import pyaudiowpatch as pa
-    with pa.PyAudio() as audio:
-        result = []
-        for index in range(audio.get_device_count()):
-            info = audio.get_device_info_by_index(index)
-            if info["maxInputChannels"]:
-                api = audio.get_host_api_info_by_index(info["hostApi"])["name"]
-                result.append({"index": index, "name": info["name"], "api": api,
-                               "loopback": bool(info.get("isLoopbackDevice", False))})
-        return result
+    with audio_process() as stream:
+        return stream.receive(20)
 
 
 def pcm_to_float(data: bytes, channels: int, rate: int):
@@ -54,51 +47,41 @@ class Capture(QThread):
 
     def run(self):
         try:
-            import pyaudiowpatch as pa
             folder = self.root / "audio" / str(self.mid)
             folder.mkdir(parents=True, exist_ok=True)
-            with pa.PyAudio() as audio:
-                info = audio.get_device_info_by_index(self.index)
-                channels = min(2, int(info["maxInputChannels"]))
-                rate = int(info["defaultSampleRate"])
-                frames = max(256, rate // 10)
-                stream = audio.open(format=pa.paInt16, channels=channels, rate=rate, input=True,
-                                    input_device_index=self.index, frames_per_buffer=frames)
+            with audio_process(self.index) as stream:
+                channels, rate, frames = 2, 48000, 4800
                 self.ready.emit(self.source)
-                try:
-                    while not self.stop_event.is_set():
-                        if shutil.disk_usage(folder).free < 250 * 1024**2:
-                            raise RuntimeError("На диске осталось меньше 250 МБ. Запись остановлена.")
-                        path = folder / f"{uuid.uuid4().hex}.wav"
-                        offset = time.monotonic() - self.epoch
-                        count = 0
-                        # Sidecar lets a completed/partial wave be recovered after an unexpected exit.
-                        meta = {"meeting_id": self.mid, "source": self.source, "offset": offset, "path": str(path)}
-                        path.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
-                        try:
-                            with wave.open(str(path), "wb") as out:
-                                out.setnchannels(channels)
-                                out.setsampwidth(2)
-                                out.setframerate(rate)
-                                while count < rate * self.seconds and not self.stop_event.is_set():
-                                    # Overflow raises an explicit error instead of silently omitting audio.
-                                    raw = stream.read(min(frames, rate * self.seconds - count), exception_on_overflow=True)
-                                    out.writeframes(raw)
-                                    count += len(raw) // (channels * 2)
-                                    sample = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
-                                    rms = float(np.sqrt(np.mean(sample * sample))) if len(sample) else 0
-                                    dbfs = 20 * math.log10(max(rms, 1e-6))
-                                    self.level.emit(self.source, int(max(0, min(100, (dbfs + 60) / 60 * 100))))
-                        finally:
-                            if count:
-                                self.db.add_chunk(self.mid, self.source, path, offset, count / rate)
-                                path.with_suffix(".json").unlink(missing_ok=True)
-                            else:
-                                path.unlink(missing_ok=True)
-                                path.with_suffix(".json").unlink(missing_ok=True)
-                finally:
-                    stream.stop_stream()
-                    stream.close()
+                while not self.stop_event.is_set():
+                    if shutil.disk_usage(folder).free < 250 * 1024**2:
+                        raise RuntimeError("На диске осталось меньше 250 МБ. Запись остановлена.")
+                    path = folder / f"{uuid.uuid4().hex}.wav"
+                    offset = time.monotonic() - self.epoch
+                    count = 0
+                    # Sidecar lets a completed/partial wave be recovered after an unexpected exit.
+                    meta = {"meeting_id": self.mid, "source": self.source, "offset": offset, "path": str(path)}
+                    path.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+                    try:
+                        with wave.open(str(path), "wb") as out:
+                            out.setnchannels(channels)
+                            out.setsampwidth(2)
+                            out.setframerate(rate)
+                            while count < rate * self.seconds and not self.stop_event.is_set():
+                                # Overflow raises an explicit error instead of silently omitting audio.
+                                raw = stream.read(frames)
+                                out.writeframes(raw)
+                                count += len(raw) // (channels * 2)
+                                sample = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+                                rms = float(np.sqrt(np.mean(sample * sample))) if len(sample) else 0
+                                dbfs = 20 * math.log10(max(rms, 1e-6))
+                                self.level.emit(self.source, int(max(0, min(100, (dbfs + 60) / 60 * 100))))
+                    finally:
+                        if count:
+                            self.db.add_chunk(self.mid, self.source, path, offset, count / rate)
+                            path.with_suffix(".json").unlink(missing_ok=True)
+                        else:
+                            path.unlink(missing_ok=True)
+                            path.with_suffix(".json").unlink(missing_ok=True)
         except Exception as exc:
             self.error.emit(f"{self.source}: {exc}")
         finally:
@@ -140,14 +123,20 @@ class Transcriber(QThread):
         model = None
         try:
             enforce_offline()
-            path = Path(self.settings.model_path)
-            if not self.settings.model_path or not (path / "model.bin").is_file() or not (path / "tokenizer.json").is_file():
-                raise RuntimeError("Укажите папку полной модели faster-whisper: нужны model.bin и tokenizer.json.")
-            from faster_whisper import WhisperModel
-            self.status.emit("Загрузка локальной модели…")
-            model = WhisperModel(str(path.resolve()), device=self.settings.device,
-                                 compute_type=self.settings.compute_type, cpu_threads=self.settings.cpu_threads,
-                                 local_files_only=True, num_workers=1)
+            giga = self.settings.speech_backend == "gigaam"
+            if giga:
+                from .giga import GigaSpeech
+                self.status.emit("Загрузка GigaAM v3 · CPU…")
+                model = GigaSpeech(self.settings.giga_path, self.settings.cpu_threads)
+            else:
+                path = Path(self.settings.model_path)
+                if not self.settings.model_path or not (path / "model.bin").is_file() or not (path / "tokenizer.json").is_file():
+                    raise RuntimeError("Укажите папку полной модели faster-whisper: нужны model.bin и tokenizer.json.")
+                from faster_whisper import WhisperModel
+                self.status.emit("Загрузка локальной модели…")
+                model = WhisperModel(str(path.resolve()), device=self.settings.device,
+                                     compute_type=self.settings.compute_type, cpu_threads=self.settings.cpu_threads,
+                                     local_files_only=True, num_workers=1)
             self.status.emit("Распознавание готово")
             while not self.stop_event.is_set():
                 pending = self.db.rows("SELECT * FROM chunks WHERE state='pending' ORDER BY id LIMIT 1")
@@ -160,10 +149,13 @@ class Transcriber(QThread):
                     with wave.open(chunk["path"]) as audio:
                         samples = pcm_to_float(audio.readframes(audio.getnframes()), audio.getnchannels(), audio.getframerate())
                     terms = self.db.rows("SELECT * FROM terms ORDER BY uses DESC,wrong LIMIT 100")
-                    prompt = ", ".join(t["correct"] for t in terms)[:1000]
-                    result, _ = model.transcribe(samples, language=self.settings.language or None,
-                                                 beam_size=1, vad_filter=True, condition_on_previous_text=False,
-                                                 initial_prompt=prompt or None)
+                    if giga:
+                        result = model.segments(samples)
+                    else:
+                        prompt = ", ".join(t["correct"] for t in terms)[:1000]
+                        result, _ = model.transcribe(samples, language=self.settings.language or None,
+                                                     beam_size=1, vad_filter=True, condition_on_previous_text=False,
+                                                     initial_prompt=prompt or None)
                     segments = []
                     for segment in result:
                         if segment.text.strip():
