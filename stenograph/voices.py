@@ -61,7 +61,7 @@ class Voices:
         scores = [float(v @ vector) for v in centers]
         if not np.isfinite(vector).all() or np.linalg.norm(vector) < .9:
             return source
-        if scores and max(scores) < .42 and len(samples) < 24000:
+        if scores and max(scores) < .42 and (len(samples) < 24000 or max(scores) >= .32):
             return source
         if not scores or max(scores) < .42:
             centers.append(vector)
@@ -83,7 +83,7 @@ def speech_turns(samples):
         return [(0, len(samples))]
     from faster_whisper.vad import get_speech_timestamps, VadOptions
     spans = get_speech_timestamps(samples, VadOptions(
-        min_speech_duration_ms=180, min_silence_duration_ms=275, speech_pad_ms=65))
+        min_speech_duration_ms=180, min_silence_duration_ms=450, speech_pad_ms=65))
     if len(spans) < 2:
         return list(turns(samples))
     cuts = [0]

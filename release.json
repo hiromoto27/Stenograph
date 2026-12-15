@@ -52,7 +52,7 @@
     "stenograph/runtime_guard.py": "0c1e91458f6503ebddfcdf1151574c0aa6f540fe4125224043dcfa33fcff3895",
     "stenograph/semantic.py": "9c61bbda245f5878b18365b08694d50ff93da39860260cd6acf454b7f79f6b04",
     "stenograph/updates.py": "9d91a8e98d18f51606a89f69cf0734a1c9338289341ba15ac01f995e6add5d27",
-    "stenograph/voices.py": "d4e66dd176922aa6e5799f0b5672e6cb51016e38ac37f8fdc1a9a42511f557df",
+    "stenograph/voices.py": "f3c78e05008583372ff2687bebd3f5dd1c6225bf889b63e5e47d8685dc5282e1",
     "stenograph/wasapi.py": "ed1cddb7f530eb4ab239537b24511297c8df1fb2e3b43b1b47e54ad48c8c1de5",
     "stenograph/widgets.py": "7a5c78dcff4d01e765c277c4110f8ee81032b9c44e434d9ad63a8506d04eb0f7",
     "tests/test_audio.py": "9eae7302e831822b4d96090232b9027a18e02b66fda2f8c8cb7a9d3bc58ca682",
