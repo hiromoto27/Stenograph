@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import uuid
-import wave
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -21,8 +21,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .dispatcher import ModelDispatcher
 from .desk import Today, Wave, Mini, Conversation
-from .audio import Capture, Transcriber, devices, recover_audio
+from .audio import Capture, MicCheck, Transcriber, devices, recover_audio
 from .config import Settings
 from .db import Database, fingerprint
 from .exports import guide_html, mindmap_data, report_html, standalone
@@ -83,6 +84,10 @@ class MainWindow(QMainWindow):
         self.mid = None
         self.device_job = self.setup_job = self.search_job = None
         self.captures = []
+        self.import_job = self.mic_job = None
+        self.pause_event = threading.Event()
+        self.recording = threading.Event()
+        self.dispatch = ModelDispatcher()
         self.transcriber = None
         self.analysis = None
         self.record_epoch = None
@@ -107,7 +112,7 @@ class MainWindow(QMainWindow):
         self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.4.0", "muted"))
+        side.addWidget(label("Версия 0.5.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -165,7 +170,7 @@ class MainWindow(QMainWindow):
         self.meeting_list.currentItemChanged.connect(self.select_meeting)
         column.addWidget(self.meeting_list)
         column.addWidget(button("Импорт текста", self.import_text))
-        column.addWidget(button("Импорт WAV", self.import_wav))
+        column.addWidget(button("Импорт аудио", self.import_audio))
         split.addWidget(left)
         right = QWidget()
         pane = QVBoxLayout(right)
@@ -184,7 +189,14 @@ class MainWindow(QMainWindow):
         form.addRow("Уровень микрофона", self.mic_level)
         form.addRow("Звук встречи", self.system)
         form.addRow("Уровень системы", self.system_level)
-        form.addRow(button("Обновить устройства", self.refresh_devices))
+        tools = QHBoxLayout()
+        tools.addWidget(button("Обновить устройства", self.refresh_devices))
+        tools.addWidget(button("Проверить микрофон · 5 с", self.check_mic))
+        self.denoise = QCheckBox("Шумоподавление")
+        self.denoise.setChecked(self.settings.denoise)
+        self.denoise.toggled.connect(self.save_noise)
+        tools.addWidget(self.denoise)
+        form.addRow(tools)
         pane.addWidget(inputs)
         self.record_controls = inputs
         actions = QHBoxLayout()
@@ -195,12 +207,15 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.elapsed = label("00:00:00", "muted")
         actions.addWidget(self.record_button)
+        self.pause_button = button("Пауза", self.toggle_pause)
+        self.pause_button.setEnabled(False)
+        actions.addWidget(self.pause_button)
         actions.addWidget(self.stop_button)
-        actions.addWidget(button("Распознать очередь", self.start_transcriber))
+        column.addWidget(button("Распознать очередь", self.start_transcriber))
         actions.addWidget(self.elapsed)
         actions.addWidget(button("Мини-режим", self.show_mini))
         self.wave = Wave()
-        actions.insertWidget(2, self.wave, 1)
+        actions.insertWidget(3, self.wave, 1)
         pane.addLayout(actions)
         self.queue_label = label("Готово к записи", "muted", True)
         pane.addWidget(self.queue_label)
@@ -479,7 +494,7 @@ class MainWindow(QMainWindow):
     def apply_update(self):
         if not self.release:
             return
-        workers = self.captures + [x for x in (self.transcriber, self.analysis) if x]
+        workers = self.captures + [x for x in (self.transcriber, self.analysis, self.import_job, self.mic_job) if x]
         if any(w.isRunning() for w in workers):
             self.info("Остановите запись и дождитесь завершения распознавания и протокола.")
             return
@@ -652,7 +667,15 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.device_error(str(exc))
 
+    def save_noise(self, enabled):
+        self.settings.denoise = enabled
+        self.settings.save(self.root)
+        if self.transcriber and self.transcriber.isRunning():
+            self.queue_label.setText("Настройка вступит в силу при следующем запуске распознавания.")
+
     def start_recording(self):
+        if self.audio_busy() or self.record_epoch is not None:
+            return self.info("Сначала завершите текущую обработку.")
         if not self.require_meeting():
             return
         selected = [("Микрофон", self.mic.currentData()), ("Система", self.system.currentData())]
@@ -663,6 +686,8 @@ class MainWindow(QMainWindow):
         if not self.save_settings(silent=True):
             return
         offsets = self.db.rows("SELECT MAX(offset+duration) AS last FROM chunks WHERE meeting_id=?", (self.mid,))
+        self.pause_event.clear()
+        self.recording.set()
         self.capture_failed = False
         self.wave_timer.start(100)
         self.wave.samples.clear()
@@ -674,7 +699,7 @@ class MainWindow(QMainWindow):
         self.captures = []
         for source, index in selected:
             if index is not None:
-                worker = Capture(self.db, self.root, self.mid, source, index, self.settings.chunk_seconds, self.record_epoch)
+                worker = Capture(self.db, self.root, self.mid, source, index, self.settings.chunk_seconds, self.record_epoch, self.pause_event)
                 worker.ready.connect(self.source_ready)
                 worker.level.connect(self.set_level)
                 worker.error.connect(self.capture_error)
@@ -696,6 +721,8 @@ class MainWindow(QMainWindow):
         self.ready_sources.add(source)
         if self.record_epoch and len(self.ready_sources) == len(self.captures):
             self.record_button.setText("● Идёт запись")
+            self.pause_button.setEnabled(self.stop_button.isEnabled())
+            self.mini.sync()
 
     def set_level(self, source, value):
         (self.mic_level if source == "Микрофон" else self.system_level).setValue(value)
@@ -708,6 +735,7 @@ class MainWindow(QMainWindow):
         self.error(message)
 
     def stop_recording(self):
+        self.pause_button.setEnabled(False)
         for capture in self.captures:
             capture.stop()
         self.stop_button.setEnabled(False)
@@ -717,6 +745,10 @@ class MainWindow(QMainWindow):
         if any(c.isRunning() for c in self.captures):
             return
         self.record_epoch = None
+        self.recording.clear()
+        self.pause_event.clear()
+        self.pause_button.setEnabled(False)
+        self.pause_button.setText("Пауза")
         self.wave_timer.stop()
         self.today.new.setText("+  Новая встреча")
         self.today.state.setText("Запись с микрофона и звук онлайн-встречи")
@@ -730,7 +762,9 @@ class MainWindow(QMainWindow):
         if self.capture_failed:
             self.queue_label.setText("Сбой записи. Проверьте устройства и сохранённые фрагменты.")
             return
-        self.queue_label.setText("Запись сохранена. Ожидайте завершения очереди распознавания.")
+        self.queue_label.setText("Запись сохранена. Дождитесь распознавания." if
+                                 self.transcriber and self.transcriber.isRunning() else
+                                 "Запись сохранена. Нажмите «Распознать очередь» после подготовки модели.")
 
     @Slot(int)
     def transcript_changed(self, mid):
@@ -746,16 +780,21 @@ class MainWindow(QMainWindow):
             if self.transcriber.stop_event.is_set():
                 QTimer.singleShot(400, self.start_transcriber)
             return
+        if problem := self.dispatch.admit("распознавание"):
+            self.queue_label.setText(problem + " Запись можно обработать из очереди.")
+            return
         if not self.settings.speech_path:
             return self.info("Укажите локальную модель в разделе «Модели и компьютер».")
         self.db.execute("UPDATE chunks SET state='pending',error='' WHERE state='error'")
-        self.transcriber = Transcriber(self.db, Settings(**vars(self.settings)))
+        self.transcriber = Transcriber(self.db, Settings(**vars(self.settings)), self.recording)
         self.transcriber.changed.connect(self.transcript_changed, Qt.ConnectionType.QueuedConnection)
         self.transcriber.status.connect(self.queue_label.setText)
         self.transcriber.error.connect(self.error)
-        self.transcriber.start()
+        self.dispatch.start("распознавание", self.transcriber)
 
     def analyze(self):
+        if self.audio_busy():
+            return self.info("Дождитесь завершения импорта или проверки.")
         if not self.require_meeting():
             return
         if any(c.isRunning() for c in self.captures):
@@ -770,6 +809,8 @@ class MainWindow(QMainWindow):
             return
         if self.analysis and self.analysis.isRunning():
             return
+        if problem := self.dispatch.admit("анализ"):
+            return self.info(problem)
         self.analysis = Analyze(self.db, self.mid, self.settings.llm_model, self.settings.llm_backend,
                                 self.settings.gguf_path, self.settings.cpu_threads)
         self.analysis.progress.connect(self.queue_label.setText)
@@ -777,7 +818,7 @@ class MainWindow(QMainWindow):
         self.analysis.completed.connect(self.analysis_done)
         self.analysis.finished.connect(lambda: self.analyze_button.setEnabled(True))
         self.analyze_button.setEnabled(False)
-        self.analysis.start()
+        self.dispatch.start("анализ", self.analysis)
 
     def analysis_done(self, mid):
         if self.mid == mid:
@@ -804,47 +845,76 @@ class MainWindow(QMainWindow):
             self.db.add_text(self.mid, text)
             self.refresh_current()
 
-    def import_wav(self):
-        if any(c.isRunning() for c in self.captures):
-            return self.info("Остановите запись перед импортом.")
+    def audio_busy(self):
+        return any(job and job.isRunning() for job in (self.import_job, self.mic_job))
+
+    def import_audio(self):
+        if self.audio_busy() or self.record_epoch is not None or (self.analysis and self.analysis.isRunning()):
+            return self.info("Сначала завершите текущую обработку или запись.")
         if not self.require_meeting():
             return
-        name, _ = QFileDialog.getOpenFileName(self, "Импорт аудио", "", "PCM WAV (*.wav)")
+        name, _ = QFileDialog.getOpenFileName(self, "Импорт аудио", "", "Аудио (*.wav *.mp3 *.m4a *.ogg *.opus)")
         if not name:
             return
-        try:
-            # Split on disk instead of loading a whole meeting into memory.
-            folder = self.root / "audio" / str(self.mid)
-            folder.mkdir(parents=True, exist_ok=True)
-            base = self.db.rows("SELECT MAX(offset+duration) AS last FROM chunks WHERE meeting_id=?", (self.mid,))[0]["last"] or 0
-            with wave.open(name) as audio:
-                if audio.getsampwidth() != 2 or audio.getcomptype() != "NONE":
-                    raise ValueError("Нужен несжатый 16-bit PCM WAV.")
-                rate, channels = audio.getframerate(), audio.getnchannels()
-                offset = 0
-                while True:
-                    raw = audio.readframes(rate * min(20, self.settings.chunk_seconds))
-                    if raw and audio.tell() < audio.getnframes():
-                        from .voices import quiet_cut
-                        import numpy as np
-                        samples = np.frombuffer(raw, dtype="<i2").reshape(-1, channels)
-                        cut = quiet_cut(samples.astype(np.float32)/32768, rate)
-                        audio.setpos(audio.tell() - len(samples) + cut)
-                        raw = raw[:cut * channels * 2]
-                    if not raw:
-                        break
-                    path = folder / f"{uuid.uuid4().hex}.wav"
-                    with wave.open(str(path), "wb") as out:
-                        out.setnchannels(channels)
-                        out.setsampwidth(2)
-                        out.setframerate(rate)
-                        out.writeframes(raw)
-                    duration = len(raw) / (2 * channels * rate)
-                    self.db.add_chunk(self.mid, "Импорт WAV", path, base + offset, duration)
-                    offset += duration
-            self.queue_label.setText("Аудио импортировано. Нажмите «Распознать очередь».")
-        except Exception as exc:
-            self.error(str(exc))
+        from .media import import_audio
+        mid, seconds = self.mid, self.settings.chunk_seconds
+        self.import_job = BackgroundCall(lambda: import_audio(self.db, self.root, mid, name, seconds), self)
+        self.import_job.completed.connect(self.import_done)
+        self.import_job.error.connect(self.import_error)
+        self.queue_label.setText("Импортирую аудио…")
+        self.import_job.start()
+
+    @Slot(str)
+    def import_error(self, message):
+        self.queue_label.setText("Импорт не завершён.")
+        self.error(message)
+
+    @Slot(object)
+    def import_done(self, mid):
+        if self.mid == mid:
+            self.refresh_current()
+        self.queue_label.setText("Аудио добавлено. Нажмите «Распознать очередь».")
+
+    def check_mic(self):
+        if self.audio_busy() or self.record_epoch is not None or (self.device_job and self.device_job.isRunning()):
+            return
+        if self.mic.currentData() is None:
+            return self.info("Выберите микрофон.")
+        self.record_controls.setEnabled(False)
+        self.record_button.setEnabled(False)
+        self.queue_label.setText("Говорите 5 секунд. Проверка не сохраняет звук.")
+        self.mic_job = MicCheck(self.mic.currentData())
+        self.mic_job.level.connect(self.set_level)
+        self.mic_job.result.connect(self.queue_label.setText)
+        self.mic_job.finished.connect(self.mic_checked)
+        self.mic_job.start()
+
+    @Slot()
+    def mic_checked(self):
+        self.record_controls.setEnabled(True)
+        self.record_button.setEnabled(True)
+
+    def toggle_pause(self):
+        if not self.pause_button.isEnabled() or self.record_epoch is None:
+            return
+        if self.pause_event.is_set():
+            self.record_epoch += time.monotonic()-self.paused_at
+            self.pause_event.clear()
+            self.pause_button.setText("Пауза")
+            self.record_button.setText("● Идёт запись")
+            self.wave_timer.start(100)
+        else:
+            self.paused_at = time.monotonic()
+            self.pause_event.set()
+            self.pause_button.setText("Продолжить")
+            self.record_button.setText("Пауза")
+            self.wave_timer.stop()
+        self.mini.sync()
+
+    def elapsed_seconds(self):
+        if self.record_epoch is None:
+            return 0
+        return (self.paused_at if self.pause_event.is_set() else time.monotonic()) - self.record_epoch
 
     def refresh_tasks(self, *_):
         if self.today.isVisible():
@@ -919,12 +989,14 @@ class MainWindow(QMainWindow):
             return
         query = self.query.text().strip()
         if self.semantic.isChecked() and query:
+            if problem := self.dispatch.admit("поиск по смыслу"):
+                return self.info(problem)
             from .semantic import similar
             self.statusBar().showMessage("Сравниваю по смыслу. Первый поиск создаёт локальный индекс…")
             self.search_job = BackgroundCall(lambda: similar(self.db, query), self)
             self.search_job.completed.connect(self.show_results)
             self.search_job.error.connect(self.error)
-            self.search_job.start()
+            self.dispatch.start("поиск по смыслу", self.search_job)
             return
         self.show_results(self.db.search(query, self.phrase.isChecked()))
 
@@ -993,6 +1065,8 @@ class MainWindow(QMainWindow):
             Path(path).write_text(json.dumps(mindmap_data(self.db, None if self.map_all.isChecked() else self.mid), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def setup_model(self, voice):
+        if problem := self.dispatch.admit("подготовка модели"):
+            return self.info(problem)
         from .downloads import setup
         if self.setup_job and self.setup_job.isRunning():
             return self.info("Дождитесь завершения загрузки.")
@@ -1003,7 +1077,7 @@ class MainWindow(QMainWindow):
         self.setup_job = BackgroundCall(lambda: setup(self.root, voice, threads), self)
         self.setup_job.completed.connect(self.model_ready)
         self.setup_job.error.connect(self.error)
-        self.setup_job.start()
+        self.dispatch.start("подготовка модели", self.setup_job)
 
     @Slot(object)
     def model_ready(self, result):
@@ -1122,7 +1196,7 @@ class MainWindow(QMainWindow):
             return
         mid = self.mid
         screen_index = self.screen_select.currentData()
-        at = time.monotonic() - self.record_epoch if self.record_epoch else 0
+        at = self.elapsed_seconds()
         self.hide()
         QTimer.singleShot(3000, lambda: self.finish_shot(mid, screen_index, caption, at))
 
@@ -1193,7 +1267,7 @@ class MainWindow(QMainWindow):
 
     def tick(self):
         if self.record_epoch:
-            self.elapsed.setText(clock(time.monotonic() - self.record_epoch))
+            self.elapsed.setText(clock(self.elapsed_seconds()))
             self.today.state.setText(self.record_button.text()+"   ·   "+self.elapsed.text())
         if self.mini.isVisible():
             self.mini.sync()
@@ -1215,7 +1289,7 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(task["title"], task["context"][:250], QSystemTrayIcon.MessageIcon.Information, 10000)
             dialog.show()
         if self.quitting:
-            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job, self.setup_job, self.search_job) if x]
+            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job, self.setup_job, self.search_job, self.mic_job, self.import_job) if x]
             if not any(w.isRunning() for w in workers):
                 self.timer.stop()
                 self.tray.hide()
@@ -1235,6 +1309,8 @@ class MainWindow(QMainWindow):
 
     def quit_app(self):
         self.quitting = True
+        if self.mic_job:
+            self.mic_job.requestInterruption()
         self.mini.hide()
         self.stop_recording()
         if self.transcriber:

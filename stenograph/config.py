@@ -15,6 +15,7 @@ def data_root() -> Path:
 
 @dataclass
 class Settings:
+    denoise: bool = False
     voices: bool = False
     speech_backend: str = "whisper"
     giga_path: str = ""

@@ -59,11 +59,36 @@ class Voices:
         vector /= max(np.linalg.norm(vector), 1e-8)
         centers = self.centers.setdefault((mid, source), [])
         scores = [float(v @ vector) for v in centers]
+        if not np.isfinite(vector).all() or np.linalg.norm(vector) < .9:
+            return source
+        if scores and max(scores) < .42 and len(samples) < 24000:
+            return source
         if not scores or max(scores) < .42:
             centers.append(vector)
             index = len(centers)-1
         else:
             index = int(np.argmax(scores))
+            if len(scores) > 1 and max(scores)-sorted(scores)[-2] < .05:
+                return source
+            if max(scores) < .55:
+                return f'{source} · Голос {index+1}'
             v = centers[index] + vector
             centers[index] = v / np.linalg.norm(v)
         return f'{source} · Голос {index+1}'
+
+
+def speech_turns(samples):
+    """Split at Silero pauses while preserving even quiet and very short utterances."""
+    if len(samples) < 16000:
+        return [(0, len(samples))]
+    from faster_whisper.vad import get_speech_timestamps, VadOptions
+    spans = get_speech_timestamps(samples, VadOptions(
+        min_speech_duration_ms=180, min_silence_duration_ms=275, speech_pad_ms=65))
+    if len(spans) < 2:
+        return list(turns(samples))
+    cuts = [0]
+    for left, right in zip(spans, spans[1:]):
+        cut = int((left["end"] + right["start"])//2)
+        if cut-cuts[-1] >= 8000 and len(samples)-cut >= 8000:
+            cuts.append(cut)
+    return list(zip(cuts, cuts[1:] + [len(samples)]))

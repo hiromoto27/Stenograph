@@ -30,6 +30,10 @@ def main():
         return 1
     try:
         if "--self-test" in sys.argv:
+            import numpy as np
+            from .voices import speech_turns
+            from .media import pcm_chunks  # noqa: F401
+            speech_turns(np.zeros(16000, dtype=np.float32))
             import onnx_asr  # noqa: F401
             import onnxruntime  # noqa: F401
             from faster_whisper import WhisperModel  # noqa: F401

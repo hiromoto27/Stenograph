@@ -16,7 +16,7 @@ def similar(db, query):
         raise RuntimeError("Запустите Ollama и один раз выполните в CMD: ollama pull bge-m3") from exc
 
     def embed(texts):
-        data = client.request("/api/embed", {"model": MODEL, "input": texts})["embeddings"]
+        data = client.request("/api/embed", {"model": MODEL, "input": texts, "keep_alive": "5s"})["embeddings"]
         vectors = np.asarray(data, dtype="<f4")
         if vectors.ndim != 2 or len(vectors) != len(texts) or not np.isfinite(vectors).all():
             raise ValueError("Некорректный ответ модели поиска")

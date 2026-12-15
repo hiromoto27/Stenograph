@@ -77,16 +77,20 @@ class Mini(QDialog):
         self.wave = Wave()
         self.action = QPushButton()
         self.action.clicked.connect(self.toggle)
+        self.pause = QPushButton("Пауза")
+        self.pause.clicked.connect(owner.toggle_pause)
         expand = QPushButton("Развернуть")
         expand.clicked.connect(self.reject)
-        for obj in [self.time, self.wave, self.action, expand]:
+        for obj in [self.time, self.wave, self.pause, self.action, expand]:
             row.addWidget(obj)
-        self.setFixedSize(490, 78)
+        self.setFixedSize(600, 78)
         self.finished.connect(self.restore)
 
     def sync(self):
         w = self.owner
         active = w.record_epoch is not None
+        self.pause.setEnabled(w.pause_button.isEnabled())
+        self.pause.setText(w.pause_button.text())
         self.time.setText(w.elapsed.text() if active else "Готово")
         self.action.setText("■ Стоп" if active else "● Запись")
         self.action.setEnabled((w.stop_button if active else w.record_button).isEnabled())
