@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from .agreements import PRIORITIES
+from .chat import Chat
 from .dispatcher import ModelDispatcher
 from .desk import Today, Wave, Mini, Conversation
 from .audio import Capture, MicCheck, Transcriber, devices, recover_audio
@@ -110,10 +111,10 @@ class MainWindow(QMainWindow):
         side.addWidget(label("СтеноГраф", "brand"))
         side.addWidget(label("Разговор → знания → действия", "muted", True))
         self.nav = QListWidget()
-        self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
+        self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь", "Чат с базой"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.6.0", "muted"))
+        side.addWidget(label("Версия 0.7.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -133,6 +134,8 @@ class MainWindow(QMainWindow):
         self.make_settings()
         self.make_terms()
         self.make_updates()
+        self.chat = Chat(self)
+        self.pages.addWidget(self.chat)
         self.nav.currentRowChanged.connect(self.change_page)
         self.nav.setCurrentRow(0)
         self.make_tray()
@@ -299,6 +302,7 @@ class MainWindow(QMainWindow):
         self.semantic = QCheckBox("По смыслу · Ollama")
         self.semantic.toggled.connect(self.phrase.setDisabled)
         row.addWidget(self.semantic)
+        row.addWidget(button("Открыть чат", lambda: self.nav.setCurrentRow(8)))
         row.addWidget(button("Найти", self.search, True))
         layout.addLayout(row)
         self.search_results = table(["Тип", "Название", "Фрагмент"])
@@ -501,7 +505,7 @@ class MainWindow(QMainWindow):
     def apply_update(self):
         if not self.release:
             return
-        workers = self.captures + [x for x in (self.transcriber, self.analysis, self.import_job, self.mic_job) if x]
+        workers = self.captures + [x for x in (self.transcriber, self.analysis, self.import_job, self.mic_job, self.chat.job) if x]
         if any(w.isRunning() for w in workers):
             self.info("Остановите запись и дождитесь завершения распознавания и протокола.")
             return
@@ -1018,7 +1022,9 @@ class MainWindow(QMainWindow):
         fill_table(self.search_results, [(s["kind"], s["title"], s["body"][:450]) for s in self.search_items])
 
     def open_search(self, row, col):
-        item = self.search_items[row]
+        self.open_document(self.search_items[row])
+
+    def open_document(self, item):
         if item["kind"] == "task":
             rows = self.db.rows("SELECT * FROM tasks WHERE id=?", (item["ref_id"],))
             if rows:
@@ -1307,7 +1313,7 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(task["title"], task["context"][:250], QSystemTrayIcon.MessageIcon.Information, 10000)
             dialog.show()
         if self.quitting:
-            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job, self.setup_job, self.search_job, self.mic_job, self.import_job) if x]
+            workers = self.captures + [x for x in (self.transcriber, self.analysis, self.update_job, self.ollama_job, self.device_job, self.setup_job, self.search_job, self.mic_job, self.import_job, self.chat.job) if x]
             if not any(w.isRunning() for w in workers):
                 self.timer.stop()
                 self.tray.hide()

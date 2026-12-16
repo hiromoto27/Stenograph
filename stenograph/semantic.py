@@ -7,7 +7,7 @@ from .intelligence import LocalLLM
 MODEL = "bge-m3"
 
 
-def similar(db, query):
+def similar(db, query, scope=()):
     client = LocalLLM()
     try:
         tags = client.request("/api/tags", timeout=5)["models"]
@@ -25,8 +25,9 @@ def similar(db, query):
     target = embed([query])[0]
     best = []
     last = 0
+    restriction = " AND d.meeting_id IN (" + ",".join("?" for _ in scope) + ")" if scope else ""
     while rows := db.rows("""SELECT d.*,v.vector FROM documents d LEFT JOIN vectors v
-            ON v.doc=d.id AND v.model=? WHERE d.id>? ORDER BY d.id LIMIT 16""", (version, last)):
+            ON v.doc=d.id AND v.model=? WHERE d.id>?""" + restriction + " ORDER BY d.id LIMIT 16", (version, last, *scope)):
         last = rows[-1]["id"]
         missing = [r for r in rows if r["vector"] is None]
         if missing:

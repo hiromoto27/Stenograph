@@ -62,6 +62,12 @@ class Database:
                 CREATE TABLE IF NOT EXISTS shots(
                   id INTEGER PRIMARY KEY, meeting_id INTEGER NOT NULL REFERENCES meetings(id),
                   path TEXT NOT NULL, caption TEXT NOT NULL, at_seconds REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS chats(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, scope TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS exchanges(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                  created TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS exchanges_chat ON exchanges(chat,id);
                 CREATE TABLE IF NOT EXISTS documents(
                   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ref_id INTEGER NOT NULL,
                   meeting_id INTEGER REFERENCES meetings(id), title TEXT NOT NULL, body TEXT NOT NULL,
