@@ -5,6 +5,7 @@ import html
 from pathlib import Path
 
 from .db import fingerprint
+from .history import History
 
 
 def reference(sid, mid):
@@ -78,7 +79,8 @@ def guide_html(title, steps, shots):
     return standalone(out, title)
 
 
-def mindmap_data(db, mid=None):
+def mindmap_data(db, mid=None, mode=0):
+    history = History()
     meetings = [m for m in db.meetings() if mid is None or m["id"] == mid]
     groups = {}
     for meeting in meetings:
@@ -86,11 +88,18 @@ def mindmap_data(db, mid=None):
         if not report:
             continue
         stale = report["fingerprint"] != fingerprint(db.segments(meeting["id"]))
+        if not stale:
+            history.add(meeting, report["body"])
+        if mode:
+            continue
         for topic in report["body"]["topics"]:
             group = groups.setdefault(topic["group"].casefold(), {"name": topic["group"], "topics": {}})
             node = group["topics"].setdefault(topic["name"].casefold(), {"name": topic["name"], "facts": []})
             for fact in topic["facts"]:
                 node["facts"].append({**fact, "meeting_id": meeting["id"], "meeting_title": meeting["title"], "stale": stale})
+    branches = history.branches(conflicts_only=mode == 2)
+    if mode:
+        return branches
     notes = db.rows("SELECT * FROM map_notes ORDER BY id") if mid is None else db.rows(
         "SELECT * FROM map_notes WHERE meeting_id=? ORDER BY id", (mid,))
     visible = {note['id'] for note in notes}
@@ -101,4 +110,8 @@ def mindmap_data(db, mid=None):
         node["facts"].append({"text": note["body"], "note_id": note["id"], "meeting_id": note["meeting_id"],
                               "source_id": None, "manual": True, "stale": False,
                               "links": [link for link in links if link['source_id'] == note['id'] and link['target_id'] in visible]})
+    for key, branch in branches.items():
+        while key in groups:
+            key = "@" + key
+        groups[key] = branch
     return groups

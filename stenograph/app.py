@@ -114,7 +114,7 @@ class MainWindow(QMainWindow):
         self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь", "Чат с базой"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.7.0", "muted"))
+        side.addWidget(label("Версия 0.8.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -329,6 +329,10 @@ class MainWindow(QMainWindow):
         self.node_query.setPlaceholderText("Найти раздел, тему или заметку…")
         self.node_count = label("", "muted")
         self.node_query.textChanged.connect(self.find_nodes)
+        self.map_mode = QComboBox()
+        self.map_mode.addItems(["Вся база и объекты", "По объектам", "Расхождения"])
+        self.map_mode.currentIndexChanged.connect(self.refresh_map)
+        tools.addWidget(self.map_mode)
         tools.addWidget(self.node_query)
         tools.addWidget(self.node_count)
         tools.addWidget(button("Вся карта", self.map.overview))
@@ -1063,10 +1067,23 @@ class MainWindow(QMainWindow):
                 break
 
     def refresh_map(self, *_):
-        self.map_scope = 0 if self.map_all.isChecked() else (self.mid or -1)
+        mode = self.map_mode.currentIndex()
+        self.map_mid = None if self.map_all.isChecked() else (self.mid or -1)
+        self.map_scope = -(3 * (self.map_mid or 0) + mode + 3) if mode else (self.map_mid or 0)
         positions = {r["node"]: (r["x"], r["y"]) for r in self.db.rows(
             "SELECT * FROM positions WHERE scope=?", (self.map_scope,))}
-        self.map.load(mindmap_data(self.db, self.map_scope or None), positions)
+        groups = mindmap_data(self.db, self.map_mid, mode)
+        empty = ("Расхождений не найдено. Для сравнения включите «Все встречи».",
+                 "Нет расхождений по совпадающим поручениям и статусам в актуальных протоколах.")[self.map_all.isChecked()]
+        if mode == 1:
+            empty = "В актуальных протоколах нет поручений или решений с явным номером объекта."
+        self.map.load(groups, positions, empty if mode else None)
+        if mode and groups:
+            if self.map.sceneRect().height() <= 800:
+                self.map.overview()
+            else:
+                self.map.centerOn(470, 160)
+
 
         self.find_nodes(self.node_query.text())
 
@@ -1086,7 +1103,7 @@ class MainWindow(QMainWindow):
     def export_map(self):
         path, _ = QFileDialog.getSaveFileName(self, "Экспорт карты", "mindmap.json", "JSON (*.json)")
         if path:
-            Path(path).write_text(json.dumps(mindmap_data(self.db, None if self.map_all.isChecked() else self.mid), ensure_ascii=False, indent=2), encoding="utf-8")
+            Path(path).write_text(json.dumps(mindmap_data(self.db, self.map_mid, self.map_mode.currentIndex()), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def setup_model(self, voice):
         if problem := self.dispatch.admit("подготовка модели"):

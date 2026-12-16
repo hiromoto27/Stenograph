@@ -271,28 +271,30 @@ class MindMap(QGraphicsView):
         b[0].redraw.append(redraw)
         redraw()
 
-    def load(self, groups, positions=None):
+    def load(self, groups, positions=None, empty=None):
         self.positions = positions or {}
         self.branch = ()
         self.scene().clear()
         self.resetTransform()
         if not groups:
-            self.node(0, 0, "После создания протокола здесь появятся разделы, темы и факты.", "#7465e8", width=420)
+            self.node(0, 0, empty or "После создания протокола здесь появятся разделы, темы и факты.", "#7465e8", width=420)
             return
         y = 0
         manual_nodes, links = {}, []
         for group in groups.values():
-            self.branch = (group["name"],)
+            self.branch = ("auto", group["name"]) if group.get("auto") else (group["name"],)
+            base = self.branch
             group_node = self.node(0, y, group["name"], "#9b8afc", width=210)
             for topic in group["topics"].values():
-                self.branch = (group["name"], topic["name"])
+                self.branch = (*base, topic["name"])
                 topic_node = self.node(285, y, topic["name"], "#6dace4")
                 self.edge(group_node, topic_node, "#665bbb")
                 topic_start = y
                 for fact in topic["facts"]:
                     text = ("[Моя заметка] " if fact.get("manual") else "") + ("[Обновить протокол] " if fact.get("stale") else "") + fact["text"]
                     data = ("note", fact["note_id"]) if fact.get("manual") else (fact["meeting_id"], fact["source_id"])
-                    fact_node = self.node(610, y, text, "#e2b56c" if fact.get("stale") else "#70cead",
+                    color = "#e2b56c" if fact.get("stale") else "#70cead"
+                    fact_node = self.node(610, y, text, "#ff995e" if fact.get("changes") else color,
                                           data, width=330)
                     self.edge(topic_node, fact_node, "#356d71")
                     if fact.get("manual"):

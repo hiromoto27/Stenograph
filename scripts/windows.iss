@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=StenographLocal
 AppName=СтеноГраф
-AppVersion=0.7.0
+AppVersion=0.8.0
 DefaultDirName={localappdata}\Programs\Stenograph
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
