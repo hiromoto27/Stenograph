@@ -7,22 +7,48 @@ from pathlib import Path
 from .db import fingerprint
 
 
-def evidence_html(items):
+def reference(sid, mid):
+    text = f"Реплика #{int(sid)}"
+    return f'<a style="color:#889bff" href="source:{int(mid)}/{int(sid)}">{text}</a>' if mid else text
+
+
+def evidence_html(items, mid=None):
     return "<ul>" + "".join(
-        f'<li>{html.escape(x["text"])} <small>• реплика #{x["source_id"]}</small>'
+        f'<li>{html.escape(x["text"])} · {reference(x["source_id"], mid)}'
         f'<blockquote>{html.escape(x["quote"])}</blockquote></li>' for x in items) + "</ul>"
 
 
-def report_html(title, report):
-    out = f"<h1>{html.escape(title)}</h1><p>Черновик протокола · проверьте выводы по цитатам</p>"
-    for key, label in [("summary", "Суть встречи"), ("decisions", "Решения"), ("questions", "Открытые вопросы")]:
-        out += f"<h2>{label}</h2>" + (evidence_html(report[key]) if report[key] else "<p>Не выделены.</p>")
+def report_html(title, report, mid=None):
+    from .agreements import PRIORITIES
+    esc = html.escape
+    out = f"<h1>{esc(title)}</h1><p>Черновик протокола · проверьте выводы по цитатам</p>"
+    if report.get("analysis_version"):
+        out += "<p>Сроки рассчитаны от даты создания встречи. Для импортированных записей проверьте дату.</p>"
+    if report.get("changes"):
+        out += "<h2>Возможные расхождения · проверьте обе версии</h2>"
+        for change in report["changes"]:
+            old = reference(change["previous_source"], change["previous_id"] if mid else None)
+            current = reference(change["source_id"], mid)
+            out += (f'<p><b>{esc(change["text"])}</b></p><p>Ранее: {esc(change["previous"])} · {old}</p>'
+                    f'<blockquote>{esc(change["previous_quote"])}</blockquote>'
+                    f'<p>Сейчас · {current}</p><blockquote>{esc(change["quote"])}</blockquote>')
+    for key, label in [("summary", "Суть встречи"), ("decisions", "Решения"), ("promises", "Обещания"),
+                       ("risks", "Риски"), ("questions", "Открытые вопросы"), ("objects", "Объекты"),
+                       ("organizations", "Организации")]:
+        if key in report:
+            out += f"<h2>{label}</h2>" + (evidence_html(report[key], mid) if report[key] else "<p>Не выделены.</p>")
     out += "<h2>Задачи</h2><ul>"
     for task in report["tasks"]:
-        out += f'<li><b>{html.escape(task["title"])}</b><p>{html.escape(task["context"])}</p>'
-        out += f'<p>Исполнитель: {html.escape(task["owner"] or "не указан")} · Срок в диалоге: {html.escape(task["deadline_text"] or "не указан")}</p>'
-        out += f'<blockquote>#{task["source_id"]} · {html.escape(task["quote"])}</blockquote></li>'
-    return out + "</ul>"
+        level = PRIORITIES[task.get("priority", 0)]
+        out += f'<li><b>{esc(task["title"])}</b> · {level}<p>{esc(task["context"])}</p>'
+        out += f'<p>Исполнитель: {esc(task["owner"] or "не указан")} · Срок в диалоге: {esc(task["deadline_text"] or "не указан")}</p>'
+        if task.get("due_day"):
+            out += f'<p>Предлагаемая дата: {esc(task["due_day"])}</p>'
+        out += f'<blockquote>{reference(task["source_id"], mid)} · {esc(task["quote"])}</blockquote></li>'
+    out += "</ul>"
+    for topic in report.get("topics", []):
+        out += f'<h3>{esc(topic["group"])} / {esc(topic["name"])}</h3>' + evidence_html(topic["facts"], mid)
+    return out
 
 
 def standalone(body, title):

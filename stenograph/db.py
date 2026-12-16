@@ -100,6 +100,8 @@ class Database:
             for name in ("delete_after", "purged_at", "purge_error"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE chunks ADD COLUMN {name} TEXT")
+            if "priority" not in {r[1] for r in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
             db.execute("PRAGMA user_version=2")
 
     @contextmanager
@@ -178,6 +180,11 @@ class Database:
 
     def save_report(self, mid, body, source_fingerprint):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if body.get("analysis_version") == 6:
+                current = db.execute("SELECT * FROM segments WHERE meeting_id=? ORDER BY start,id", (mid,))
+                if fingerprint(current) != source_fingerprint:
+                    raise ValueError("Расшифровка изменилась. Повторите анализ.")
             rid = db.execute("INSERT INTO reports(meeting_id,created,fingerprint,body) VALUES(?,?,?,?)",
                              (mid, now_iso(), source_fingerprint, json.dumps(body, ensure_ascii=False))).lastrowid
             # Index only current report. Previous versions remain available in reports.
@@ -187,15 +194,28 @@ class Database:
             db.execute("UPDATE chunks SET delete_after=?,purge_error=NULL WHERE meeting_id=? AND state='done' AND purged_at IS NULL",
                        (cleanup_at, mid))
             for task in body["tasks"]:
-                key = hashlib.sha256(f"{mid}|{norm(task['title'])}|{task['source_id']}".encode()).hexdigest()
+                from .agreements import normalized
+                old_key = hashlib.sha256(f"{mid}|{norm(task['title'])}|{task['source_id']}".encode()).hexdigest()
+                identity = [mid, normalized(task["title"]), "" if task.get("objects") else normalized(task["quote"]),
+                            normalized(task["owner"]), task.get("due") or task.get("due_day") or
+                            normalized(task.get("deadline_text", "")), task.get("objects", [])]
+                key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                if db.execute("SELECT 1 FROM tasks WHERE dedup=? UNION SELECT 1 FROM deleted_tasks WHERE dedup=?",
+                              (old_key, old_key)).fetchone():
+                    continue
                 if db.execute("SELECT 1 FROM deleted_tasks WHERE dedup=?", (key,)).fetchone():
                     continue
                 context = task["context"]
                 deadline = task.get("deadline_text", "").strip()
                 if deadline and norm(deadline) in norm(task["quote"]):
                     context = (context + "\nСрок из разговора: " + deadline).strip()
-                cur = db.execute("""INSERT OR IGNORE INTO tasks(meeting_id,title,context,owner,source_id,quote,dedup)
-                    VALUES(?,?,?,?,?,?,?)""", (mid, task["title"], context, task["owner"], task["source_id"], task["quote"], key))
+                if task.get("objects"):
+                    context += "\nОбъекты: " + ", ".join(task["objects"])
+                if task.get("due_day") and not task.get("due"):
+                    context += "\nПредполагаемая дата: " + task["due_day"] + " · уточните время"
+                cur = db.execute("""INSERT OR IGNORE INTO tasks(meeting_id,title,context,owner,source_id,quote,dedup,due,priority)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (mid, task["title"], context, task["owner"], task["source_id"],
+                    task["quote"], key, task.get("due") or None, task.get("priority", 0)))
                 if cur.rowcount:
                     self.index(db, "task", cur.lastrowid, mid, task["title"], context + " " + task["quote"])
             return rid
@@ -208,7 +228,7 @@ class Database:
         row["body"] = json.loads(row["body"])
         return row
 
-    def save_task(self, task_id, mid, title, context, owner, due, reminder, state):
+    def save_task(self, task_id, mid, title, context, owner, due, reminder, state, priority=None):
         if not title.strip() or state not in {"draft", "open", "done", "dismissed"}:
             raise ValueError("Укажите название и допустимый статус задачи")
         for value in (due, reminder):
@@ -225,7 +245,11 @@ class Database:
                 import uuid
                 task_id = db.execute("""INSERT INTO tasks(meeting_id,title,context,owner,due,reminder,state,dedup)
                     VALUES(?,?,?,?,?,?,?,?)""", (mid, title, context, owner, due, reminder, state, uuid.uuid4().hex)).lastrowid
-            self.index(db, "task", task_id, mid, title, context)
+            if priority is not None:
+                if priority not in (0, 1, 2):
+                    raise ValueError("Неизвестный приоритет")
+                db.execute("UPDATE tasks SET priority=? WHERE id=?", (priority, task_id))
+            self.index(db, "task", task_id, mid, title, context + " " + owner)
         return task_id
 
     def delete_task(self, task_id):

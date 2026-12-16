@@ -1,6 +1,8 @@
 from PySide6.QtCore import QThread, Signal
 
 from .db import fingerprint
+from .agreements import enrich, compare
+from datetime import datetime
 from .intelligence import EmbeddedLLM, LocalLLM, batches, merge_reports
 
 
@@ -50,7 +52,11 @@ class Analyze(QThread):
             # No partial reports: every transcript part must succeed before committing.
             if fingerprint(self.db.segments(self.mid)) != original_hash:
                 raise ValueError("Расшифровка изменилась во время анализа. Запустите создание протокола повторно.")
-            self.db.save_report(self.mid, merge_reports(results), original_hash)
+            created = self.db.rows("SELECT created FROM meetings WHERE id=?", (self.mid,))[0]["created"]
+            body = enrich(merge_reports(results), segments, datetime.fromisoformat(created).astimezone().date())
+            self.progress.emit("Сверяю договорённости по объектам…")
+            compare(self.db, self.mid, body)
+            self.db.save_report(self.mid, body, original_hash)
             self.completed.emit(self.mid)
         except Exception as exc:
             self.error.emit(f"Протокол не создан: {exc}")

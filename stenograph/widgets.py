@@ -89,6 +89,11 @@ class TaskDialog(QDialog):
         layout.addRow("Исполнитель", self.owner)
         layout.addRow("Краткое содержание", self.context)
         layout.addRow("Статус", self.state)
+        from .agreements import PRIORITIES
+        self.priority = QComboBox()
+        self.priority.addItems(PRIORITIES)
+        self.priority.setCurrentIndex(task.get("priority", 0))
+        layout.addRow("Приоритет", self.priority)
         layout.addRow(self.due_check, self.due)
         layout.addRow(self.reminder_check, self.reminder)
         presets = QHBoxLayout()
@@ -161,7 +166,7 @@ class TaskDialog(QDialog):
         def iso(edit):
             return datetime.fromtimestamp(edit.dateTime().toSecsSinceEpoch(), timezone.utc).isoformat(timespec="seconds")
         return dict(title=self.title.text().strip(), context=self.context.toPlainText(), owner=self.owner.text(),
-                    state=self.state.currentData(), due=iso(self.due) if self.due_check.isChecked() else None,
+                    priority=self.priority.currentIndex(), state=self.state.currentData(), due=iso(self.due) if self.due_check.isChecked() else None,
                     reminder=iso(self.reminder) if self.reminder_check.isChecked() else None)
 
 

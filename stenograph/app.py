@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .agreements import PRIORITIES
 from .dispatcher import ModelDispatcher
 from .desk import Today, Wave, Mini, Conversation
 from .audio import Capture, MicCheck, Transcriber, devices, recover_audio
@@ -112,7 +113,7 @@ class MainWindow(QMainWindow):
         self.nav.addItems(["Сегодня", "Встречи", "Задачи", "База знаний", "Mind-карта", "Модели и компьютер", "Словарь", "Обновления и помощь"])
         side.addWidget(self.nav)
         side.addWidget(label("●  Всё на компьютере", "badge"))
-        side.addWidget(label("Версия 0.5.0", "muted"))
+        side.addWidget(label("Версия 0.6.0", "muted"))
         layout.addWidget(sidebar)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
@@ -234,6 +235,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.transcript, "Расшифровка")
         self.protocol = QTextBrowser()
         self.protocol.setOpenExternalLinks(False)
+        self.protocol.setOpenLinks(False)
+        self.protocol.anchorClicked.connect(self.protocol_source)
         self.tabs.addTab(self.protocol, "Протокол")
         guides = QWidget()
         guide_layout = QVBoxLayout(guides)
@@ -272,9 +275,13 @@ class MainWindow(QMainWindow):
             self.task_filter.addItem(text, state)
         self.task_filter.currentIndexChanged.connect(self.refresh_tasks)
         row.addWidget(self.task_filter)
+        self.priority_filter = QComboBox()
+        self.priority_filter.addItems(["Все приоритеты", *PRIORITIES])
+        self.priority_filter.currentIndexChanged.connect(self.refresh_tasks)
+        row.addWidget(self.priority_filter)
         row.addStretch()
         layout.addLayout(row)
-        self.tasks = table(["ID", "Статус", "Задача", "Исполнитель", "Срок", "Напомнить", "Контекст"])
+        self.tasks = table(["ID", "Статус", "Приоритет", "Задача", "Исполнитель", "Срок", "Напомнить", "Контекст"])
         self.tasks.setColumnHidden(0, True)
         self.tasks.cellDoubleClicked.connect(lambda *_: self.edit_selected_task())
         layout.addWidget(self.tasks)
@@ -620,7 +627,7 @@ class MainWindow(QMainWindow):
         if report:
             stale = report["fingerprint"] != fingerprint(segments)
             banner = "<p><b>Расшифровка изменилась. Создайте протокол повторно.</b></p>" if stale else ""
-            self.protocol.setHtml(banner + report_html(meeting["title"], report["body"]))
+            self.protocol.setHtml(banner + report_html(meeting["title"], report["body"], self.mid))
         else:
             self.protocol.setPlainText("После распознавания нажмите «Создать протокол и задачи». Для анализа подготовьте модель Ollama или выберите встроенный режим в настройках.")
         expiry = self.db.rows("SELECT MIN(delete_after) AS next FROM chunks WHERE meeting_id=? AND purged_at IS NULL AND delete_after IS NOT NULL", (self.mid,))[0]["next"]
@@ -805,7 +812,8 @@ class MainWindow(QMainWindow):
         if self.transcriber and self.transcriber.isRunning():
             self.transcriber.stop()
             self.queue_label.setText("Освобождаю модель речи перед анализом…")
-            QTimer.singleShot(400, self.analyze)
+            mid = self.mid
+            QTimer.singleShot(400, lambda: self.analyze() if self.mid == mid and not self.quitting else None)
             return
         if self.analysis and self.analysis.isRunning():
             return
@@ -919,13 +927,16 @@ class MainWindow(QMainWindow):
     def refresh_tasks(self, *_):
         if self.today.isVisible():
             self.today.refresh()
-        self.task_rows = self.db.rows("SELECT * FROM tasks ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,due,id DESC")
+        self.task_rows = self.db.rows("SELECT * FROM tasks ORDER BY CASE state WHEN 'open' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END,priority DESC,due IS NULL,julianday(due),id DESC")
+        priority = self.priority_filter.currentIndex()-1
+        if priority >= 0:
+            self.task_rows = [t for t in self.task_rows if t["priority"] == priority]
         if self.task_filter.currentData():
             self.task_rows = [t for t in self.task_rows if t["state"] == self.task_filter.currentData()]
         names = {"draft": "Черновик", "open": "В работе", "done": "Выполнена", "dismissed": "Отклонена"}
         def date(value):
             return datetime.fromisoformat(value).astimezone().strftime("%d.%m %H:%M") if value else "—"
-        fill_table(self.tasks, [(t["id"], names[t["state"]], t["title"], t["owner"], date(t["due"]), date(t["reminder"]) + (" · показано" if t["notified"] else ""), t["context"]) for t in self.task_rows])
+        fill_table(self.tasks, [(t["id"], names[t["state"]], PRIORITIES[t["priority"]], t["title"], t["owner"], date(t["due"]), date(t["reminder"]) + (" · показано" if t["notified"] else ""), t["context"]) for t in self.task_rows])
 
     def edit_selected_task(self):
         row = self.tasks.currentRow()
@@ -1024,6 +1035,13 @@ class MainWindow(QMainWindow):
             elif item["kind"] == "shot":
                 self.tabs.setCurrentIndex(2)
 
+
+    def protocol_source(self, url):
+        if url.scheme() != "source":
+            return
+        parts = url.path().split("/")
+        if len(parts) == 2 and all(value.isdecimal() for value in parts):
+            self.go_source(*map(int, parts))
 
     def go_source(self, mid, sid):
         if any(c.isRunning() for c in self.captures):
